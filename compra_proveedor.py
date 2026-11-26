@@ -31,6 +31,7 @@ import re
 import logging
 import datetime
 import difflib
+import math
 from urllib.parse import urlparse
 
 import sales_order  # reusa _crm_get/_crm_post/_crm_delete, _compact, _norm, _num, _match_item
@@ -261,6 +262,49 @@ def normalizar_moneda(valor) -> str:
     if v in _ALIAS_MONEDA:
         return _ALIAS_MONEDA[v]
     return v if re.fullmatch(r"[A-Z]{3}", v) else ""
+
+
+# ── Piezas por paquete ───────────────────────────────────────────────────────────────────────────
+# El proveedor vende por paquete/caja («Set Screws … 20 Pcs») y la venta (y el catálogo/stock) cuenta PIEZAS. La línea del PO
+# queda en paquetes (cantidad y precio del proveedor) con una marca visible en su nombre, «[paq. de 20 pzas]», que la
+# recepción, el stock y el cotejo leen para trabajar en piezas.
+_RE_PAQ_NOMBRE = re.compile(r"\s*\[paq\. de (\d+) pzas\]\s*$", re.I)
+_RE_PAQ_TEXTO = [
+    re.compile(r"\b(\d{1,5})\s*[- ]?(?:pcs|pc|pieces|piece|pzs|pzas|pza|piezas|pieza|units|unidades|ct|count)\b", re.I),
+    re.compile(r"\b(?:pack|box|lot|set|bag|case|kit)\s+of\s+(\d{1,5})\b", re.I),
+    re.compile(r"\b(?:paquete|caja|bolsa|juego|lote|kit|empaque)\s+de\s+(\d{1,5})\b", re.I),
+    re.compile(r"\b(\d{1,5})\s*[- ]?(?:pack|pk)\b", re.I),
+]
+
+
+def _paq_de(link: dict) -> int:
+    """Piezas por paquete del producto de un link/documento del proveedor (por su nombre y descripción); 1 si no dice."""
+    return detectar_piezas_por_paquete(link.get("nombre"), link.get("descripcion")) or 1
+
+
+def detectar_piezas_por_paquete(*textos: str) -> int:
+    """Piezas por paquete que declara el texto del producto («20 Pcs», «pack of 20», «caja de 100», «20-pack»); 1 si no dice.
+    Solo valores entre 2 y 10,000. Es una sugerencia: el usuario la confirma o corrige en el previo."""
+    t = " ".join(str(x or "") for x in textos)
+    for rx in _RE_PAQ_TEXTO:
+        m = rx.search(t)
+        if m and 2 <= int(m.group(1)) <= 10000:
+            return int(m.group(1))
+    return 1
+
+
+def nombre_con_paquete(nombre: str, piezas: int) -> str:
+    """Nombre de la línea del PO con la marca «[paq. de N pzas]» (sin duplicarla); sin marca si N <= 1."""
+    base = separar_paquete(nombre)[0]
+    return f"{base} [paq. de {int(piezas)} pzas]" if piezas and int(piezas) > 1 else base
+
+
+def separar_paquete(nombre: str) -> tuple:
+    """(nombre sin la marca, piezas por paquete) de un nombre de línea de PO; (nombre, 1) si no trae marca."""
+    m = _RE_PAQ_NOMBRE.search(nombre or "")
+    if not m:
+        return (nombre or ""), 1
+    return (nombre or "")[:m.start()].rstrip(), max(1, int(m.group(1)))
 
 
 _MONEDAS_NOMBRE = {"USD": "US Dollar", "MXN": "Mexican Peso", "EUR": "Euro", "CAD": "Canadian Dollar",
@@ -647,9 +691,13 @@ def buscar_sales_orders_candidatas(links_data: list[dict]) -> dict:
             "mfr_part_no": (l.get("part_number_so") if (l.get("tipo_match") in ("ia", "descripcion", "parcial", "similar", "precio")
                                                         and l.get("part_number_so"))
                             else (l.get("part_number") or l.get("part_number_so") or _modelo_en_titulo(l))),
-            # Se compra lo que pide la línea de la SO (antes siempre 1); editable en el borrador.
-            "quantity": l.get("cantidad") or l.get("cantidad_so") or 1,
+            # Cantidad EN PAQUETES (la unidad del proveedor): la que traiga su documento; si no trae, lo que pide la venta (en
+            # PIEZAS) convertido a paquetes completos. Editable en el borrador.
+            "quantity": (l.get("cantidad")
+                         or (math.ceil((sales_order._num(l.get("cantidad_so")) or 1) / _paq_de(l)) if l.get("cantidad_so") else 1)),
             "unit_price": sales_order._num(l.get("precio_costo")) or 0,
+            "piezas_por_paquete": _paq_de(l),
+            "cantidad_so": sales_order._num(l.get("cantidad_so")),   # piezas que pide la venta (para comparar en el previo)
         } for l in links]
         grupos_out.append({
             "so_id": so_id,
@@ -864,7 +912,11 @@ def crear_po_y_ap(draft: dict) -> dict:
         extranjero, motivo_ext = False, "con IVA por elección tuya"
     elif _iva == "sin":
         extranjero, motivo_ext = True, "sin IVA por elección tuya"
-    n_lineas =_crear_lineas_po(po_id, currency_id, lineas, "" if extranjero else draft.get("tax_code_id", ""))
+    # Las líneas del PO quedan en PAQUETES (cantidad y precio del proveedor); si traen piezas por paquete, se marca en el nombre
+    # («[paq. de 20 pzas]») para que la recepción y el stock cuenten PIEZAS.
+    lineas_po = [{**ln, "name": nombre_con_paquete(ln.get("name") or ln.get("nombre") or "Producto",
+                                                    int(sales_order._num(ln.get("piezas_por_paquete")) or 1))} for ln in lineas]
+    n_lineas = _crear_lineas_po(po_id, currency_id, lineas_po, "" if extranjero else draft.get("tax_code_id", ""))
     if n_lineas != len(lineas):
         log.error(f"PO {po_id}: se crearon {n_lineas} de {len(lineas)} líneas")
     if n_lineas == 0:
@@ -1021,7 +1073,7 @@ def coincidencias_recepcion(pos: list[dict], texto_detectado: str = "", tracking
     for po in pos:
         for ln in (po.get("lineas") or []):
             pn = sales_order._compact(ln.get("mfr_part_no") or "")
-            nm = sales_order._compact(ln.get("name") or "")
+            nm = sales_order._compact(separar_paquete(ln.get("name") or "")[0])   # sin la marca «[paq. de N pzas]»
             if (pn and len(pn) >= 4 and pn in texto) or (nm and len(nm) >= 6 and nm in texto):
                 out.append(po)
                 break
@@ -1042,7 +1094,7 @@ def filtrar_candidatos_recepcion(pos: list[dict], texto_detectado: str = "", tra
         for po in pos:
             for ln in (po.get("lineas") or []):
                 pn = sales_order._compact(ln.get("mfr_part_no") or "")
-                nm = sales_order._compact(ln.get("name") or "")
+                nm = sales_order._compact(separar_paquete(ln.get("name") or "")[0])   # sin la marca «[paq. de N pzas]»
                 if (pn and len(pn) >= 4 and pn in texto) or (nm and len(nm) >= 6 and nm in texto):
                     coincidencias.append(po)
                     break
@@ -1174,12 +1226,15 @@ def cantidades_esperadas_po(po_id: str, ya_recibido: dict[str, float] | None = N
     for li in (rec.get("line_items") or []):
         pn = li.get("mfr_part_no") or ""
         pc = sales_order._compact(pn)
-        esperado = sales_order._num(li.get("quantity")) or 0
+        paquetes = sales_order._num(li.get("quantity")) or 0
+        _, por_paq = separar_paquete(li.get("name", ""))
+        esperado = paquetes * por_paq          # EN PIEZAS (el stock del catálogo cuenta piezas)
         recibido_previo = ya_recibido.get(pc, 0) or 0
         out.append({
             "name": li.get("name", ""), "mfr_part_no": pn,
             "cantidad_esperada": esperado, "cantidad_recibida_previo": recibido_previo,
             "cantidad_restante": max(0, esperado - recibido_previo),
+            "paquetes": paquetes, "piezas_por_paquete": por_paq,
         })
     return out
 
@@ -1209,7 +1264,7 @@ def confirmar_recepcion_parcial(po_id: str, cantidades_esta_entrega: dict[str, f
     excesos = []
     for li in lineas:
         pc = sales_order._compact(li.get("mfr_part_no") or "")
-        esperado = sales_order._num(li.get("quantity")) or 0
+        esperado = (sales_order._num(li.get("quantity")) or 0) * separar_paquete(li.get("name", ""))[1]   # en PIEZAS
         previo = ya_recibido_previo.get(pc, 0) or 0
         esta = cantidades_esta_entrega.get(pc, 0) or 0
         if esta and previo + esta > esperado + 1e-9:
@@ -1222,7 +1277,7 @@ def confirmar_recepcion_parcial(po_id: str, cantidades_esta_entrega: dict[str, f
     for li in lineas:
         pn = li.get("mfr_part_no") or ""
         pc = sales_order._compact(pn)
-        esperado = sales_order._num(li.get("quantity")) or 0
+        esperado = (sales_order._num(li.get("quantity")) or 0) * separar_paquete(li.get("name", ""))[1]   # en PIEZAS
         cantidad_esta_vez = cantidades_esta_entrega.get(pc, 0) or 0
         if cantidad_esta_vez:
             ajustes.append(_ajustar_stock(pn, cantidad_esta_vez))
