@@ -147,6 +147,21 @@ cp._cuenta_proveedor = lambda n: {}
 assert cp.proveedor_extranjero("eBay", "USD")[0] is True and cp.proveedor_extranjero("eBay", "EUR")[0] is True
 assert cp.proveedor_extranjero("Proveedor MX", "MXN")[0] is False
 
+# proveedor NACIONAL que cotiza en USD → lleva IVA (aunque el país no esté capturado, si hay indicios de que es mexicano)
+for cuenta, esperado_seguro in (({"name": "Grainger Mexico", "website": "https://www.grainger.com.mx"}, True),
+                                ({"name": "Aceros SA DE CV"}, True),
+                                ({"name": "Valvulas Tellez", "billing_address_state": "Nuevo León"}, True),
+                                ({"name": "Proveedor", "phone_office": "+52 81 1234 5678"}, True),
+                                ({"name": "Tienda", "website": "http://tienda.mx/"}, True)):
+    cp._cuenta_proveedor = lambda n, c=cuenta: dict(c)
+    ext, motivo, seguro = cp.proveedor_extranjero(cuenta["name"], "USD")
+    assert ext is False and seguro is esperado_seguro and "nacional" in motivo, (cuenta, ext, motivo, seguro)
+# sin país ni indicios (eBay, Amazon USA…): se decide por la moneda pero queda marcado como NO seguro para que el previo lo confirme
+cp._cuenta_proveedor = lambda n: {"name": "eBay"}
+assert cp.proveedor_extranjero("eBay", "USD") == (True, "sin país en 1CRM; paga en USD", False)
+assert cp.proveedor_extranjero("Ferretera ARA", "MXN")[0] is False
+cp._cuenta_proveedor = lambda n: {}
+
 # ── 5) crear_po_y_ap: validaciones, IVA, resultado ───────────────────────────────────────────────
 LIN_ARGS = []
 cp._buscar_o_crear_proveedor = lambda n: "SUP-1"
@@ -171,6 +186,19 @@ assert r["iva"].startswith("sin IVA") and LIN_ARGS[-1] == "", "proveedor extranj
 cp._cuenta_proveedor = lambda n: {"billing_address_country": "Mexico"}
 r = cp.crear_po_y_ap(borrador(currency_id="CUR-MXN"))
 assert LIN_ARGS[-1] == "TAX16" and "perfil fiscal" in r["iva"], "proveedor nacional → perfil fiscal del cliente"
+# el usuario manda: proveedor sin país que cotiza en USD pero ES nacional → «con IVA»; y a la inversa
+cp._cuenta_proveedor = lambda n: {}
+r = cp.crear_po_y_ap(borrador(currency_id="CUR-USD", iva="con"))
+assert LIN_ARGS[-1] == "TAX16" and "tuya" in r["iva"], (LIN_ARGS[-1], r["iva"])
+r = cp.crear_po_y_ap(borrador(currency_id="CUR-MXN", iva="sin"))
+assert LIN_ARGS[-1] == "" and r["iva"].startswith("sin IVA"), (LIN_ARGS[-1], r["iva"])
+r = cp.crear_po_y_ap(borrador(currency_id="CUR-USD", iva="auto"))
+assert LIN_ARGS[-1] == "", "automático + USD + sin datos → como antes (sin IVA), pero el previo lo marca como dudoso"
+# nacional por indicios que cotiza en USD → lleva IVA en automático
+cp._cuenta_proveedor = lambda n: {"name": "Grainger Mexico", "website": "https://grainger.com.mx"}
+r = cp.crear_po_y_ap(borrador(currency_id="CUR-USD"))
+assert LIN_ARGS[-1] == "TAX16" and "con IVA" in r["iva"], (LIN_ARGS[-1], r["iva"])
+cp._cuenta_proveedor = lambda n: {"billing_address_country": "Mexico"}
 # un PO que se quedó sin líneas no se deja a medias
 cp._crear_lineas_po = lambda *a, **k: 0
 DELETES.clear()

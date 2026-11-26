@@ -152,18 +152,48 @@ def _terminos_proveedor(nombre: str) -> str:
 _PAISES_NACIONALES = {"MEXICO", "MX", "MEX"}
 
 
+_RE_NOMBRE_MX = re.compile(r"S\.?\s?A\.?\s?(P\.?\s?I\.?\s?)?DE\s?C\.?\s?V|S\.?\s?DE\s?R\.?\s?L|\bMEXICO\b|\bMX\b")
+_ESTADOS_MX = {"AGUASCALIENTES", "BAJA CALIFORNIA", "BAJA CALIFORNIA SUR", "CAMPECHE", "CHIAPAS", "CHIHUAHUA", "CDMX",
+               "CIUDAD DE MEXICO", "COAHUILA", "COLIMA", "DURANGO", "GUANAJUATO", "GUERRERO", "HIDALGO", "JALISCO",
+               "ESTADO DE MEXICO", "EDOMEX", "MICHOACAN", "MORELOS", "NAYARIT", "NUEVO LEON", "OAXACA", "PUEBLA", "QUERETARO",
+               "QUINTANA ROO", "SAN LUIS POTOSI", "SINALOA", "SONORA", "TABASCO", "TAMAULIPAS", "TLAXCALA", "VERACRUZ",
+               "YUCATAN", "ZACATECAS"}
+
+
+def _senales_nacional(full: dict, nombre: str) -> list:
+    """Indicios de que la cuenta es de un proveedor MEXICANO aunque no tenga país capturado: razón social mexicana
+    (S.A. de C.V., S. de R.L.), «México» en el nombre, estado mexicano, sitio .mx, teléfono +52 o RFC capturado."""
+    out = []
+    if _RE_NOMBRE_MX.search(sales_order._norm(nombre or full.get("name", ""))):
+        out.append("razón social/nombre mexicano")
+    estado = sales_order._norm(full.get("billing_address_state") or full.get("shipping_address_state") or "")
+    if estado in _ESTADOS_MX or (full.get("billing_address_statecode") or "").startswith("MX-"):
+        out.append("estado mexicano")
+    if (full.get("website") or "").lower().rstrip("/").endswith(".mx"):
+        out.append("sitio .mx")
+    if re.match(r"\+?52", re.sub(r"[^\d+]", "", full.get("phone_office") or "")):
+        out.append("teléfono +52")
+    return out
+
+
 def proveedor_extranjero(nombre: str, moneda: str = "") -> tuple:
-    """(es_extranjero, motivo). Un proveedor del extranjero (eBay, Digi-Key, un distribuidor griego…) no cobra IVA
-    mexicano: su PO va sin IVA, igual que su Bill. Criterio: el PAÍS de su cuenta en 1CRM si está capturado; si no (42 de 77
-    proveedores no lo tienen, incluidos eBay y Amazon USA), la moneda del PO: USD/EUR = extranjero, MXN = nacional."""
+    """(es_extranjero, motivo, seguro). Un proveedor del extranjero (eBay, Digi-Key, un distribuidor griego…) no cobra IVA
+    mexicano: su PO va sin IVA, igual que su Bill; uno NACIONAL lleva IVA aunque cotice en USD. Criterio, en orden:
+      1. el PAÍS de su cuenta en 1CRM (seguro);
+      2. indicios de proveedor mexicano (razón social, estado, .mx, +52) → nacional (seguro);
+      3. sin datos (42 de 77 proveedores no tienen país: eBay, Amazon USA…): por la moneda — USD/EUR = extranjero, MXN = nacional —
+         y `seguro=False`: el previo lo marca para que lo confirmes."""
     full = _cuenta_proveedor(nombre)
     pais = sales_order._norm(full.get("billing_address_country") or full.get("shipping_address_country") or "")
     if pais:
-        return pais not in _PAISES_NACIONALES, f"país del proveedor: {pais.title()}"
+        return pais not in _PAISES_NACIONALES, f"país del proveedor: {pais.title()}", True
+    senales = _senales_nacional(full, nombre)
+    if senales:
+        return False, "proveedor nacional (" + ", ".join(senales) + ")", True
     moneda = (moneda or "").upper()
     if moneda and moneda != "MXN":
-        return True, f"sin país en 1CRM; paga en {moneda}"
-    return False, "proveedor nacional" if moneda == "MXN" else "sin país ni moneda"
+        return True, f"sin país en 1CRM; paga en {moneda}", False
+    return False, "proveedor nacional" if moneda == "MXN" else "sin país ni moneda", moneda == "MXN"
 
 
 _PALABRAS_LEGALES = {"SA", "S", "A", "DE", "CV", "RL", "SAPI", "LLC", "INC", "LTD", "GMBH", "CO", "CORP", "AG", "BV", "SRL",
@@ -608,7 +638,7 @@ def buscar_sales_orders_candidatas(links_data: list[dict]) -> dict:
         # trae: se proponen esos, y se ven en el previo marcados como «del documento».
         if not terminos_g and terminos_doc:
             terminos_g = terminos_doc
-        extr, extr_motivo = proveedor_extranjero(proveedor_sugerido, moneda_po["codigo"] if moneda_po else "")
+        extr, extr_motivo, extr_seguro = proveedor_extranjero(proveedor_sugerido, moneda_po["codigo"] if moneda_po else "")
         lineas_sugeridas = [{
             "name": l.get("nombre") or l.get("descripcion_so") or "Producto",
             # Si la coincidencia con la venta NO fue por número de parte (IA, descripción, prefijo…), el número del proveedor
@@ -636,7 +666,8 @@ def buscar_sales_orders_candidatas(links_data: list[dict]) -> dict:
             "moneda_codigo": moneda_po["codigo"] if moneda_po else "",
             # IVA de las líneas del PO: proveedor extranjero = sin IVA (igual que su Bill); nacional = perfil fiscal del cliente.
             "proveedor_extranjero": extr,
-            "iva_texto": (f"Sin IVA ({extr_motivo})" if extr else "IVA según el perfil fiscal de la cuenta del cliente"),
+            "iva_incierto": not extr_seguro,   # sin país ni indicios: se decidió por la moneda → el previo pide confirmar
+            "iva_texto": (f"Sin IVA ({extr_motivo})" if extr else f"Con IVA según el perfil fiscal de la cuenta del cliente ({extr_motivo})"),
             "moneda_so_id": detalle["currency_id"],
             "monedas_opciones": list(_monedas_crm().values()),
             "terminos_pago": terminos_g,
@@ -826,8 +857,14 @@ def crear_po_y_ap(draft: dict) -> dict:
     # IVA: un proveedor extranjero no cobra IVA mexicano → líneas sin impuesto (el PO cuadra con su Bill); uno nacional
     # lleva el perfil fiscal del cliente de la venta.
     moneda_codigo = next((k for k, m in _monedas_crm().items() if m.get("id") == currency_id), "")
-    extranjero, motivo_ext = proveedor_extranjero(draft.get("proveedor_nombre", ""), moneda_codigo)
-    n_lineas = _crear_lineas_po(po_id, currency_id, lineas, "" if extranjero else draft.get("tax_code_id", ""))
+    extranjero, motivo_ext, _seguro = proveedor_extranjero(draft.get("proveedor_nombre", ""), moneda_codigo)
+    # El usuario puede forzarlo en el previo (los proveedores sin país en 1CRM son ambiguos): su elección manda.
+    _iva = (draft.get("iva") or "auto").lower()
+    if _iva == "con":
+        extranjero, motivo_ext = False, "con IVA por elección tuya"
+    elif _iva == "sin":
+        extranjero, motivo_ext = True, "sin IVA por elección tuya"
+    n_lineas =_crear_lineas_po(po_id, currency_id, lineas, "" if extranjero else draft.get("tax_code_id", ""))
     if n_lineas != len(lineas):
         log.error(f"PO {po_id}: se crearon {n_lineas} de {len(lineas)} líneas")
     if n_lineas == 0:
@@ -888,7 +925,7 @@ def crear_po_y_ap(draft: dict) -> dict:
         "po_nombre": nombre_po,
         "partes": list(dict.fromkeys(partes)),
         "lineas_creadas": n_lineas, "lineas_esperadas": len(lineas),
-        "iva": f"sin IVA ({motivo_ext})" if extranjero else "IVA según el perfil fiscal del cliente",
+        "iva": f"sin IVA ({motivo_ext})" if extranjero else f"con IVA según el perfil fiscal del cliente ({motivo_ext})",
         "terms": terms_guardados["po"],
         "bill_terms": terms_guardados["bill"],
         "bill_due_date": bill_payload["due_date"],
