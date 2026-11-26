@@ -4763,6 +4763,11 @@ def _pagos_vigentes() -> dict:
         for p in _mensajes_con_marcador("PAGO_REGISTRADO"):
             if p.get("ok") and p.get("registro_id") and p.get("payment_id"):
                 pagos[p["payment_id"]] = {"registro_id": p["registro_id"], "monto": float(p.get("monto") or 0)}
+        # Cobros que el sincronizador trajo de Alegra: crean un Payment en 1CRM y también RESTAN del saldo (antes el
+        # conciliador no los veía y podía registrar el mismo cobro otra vez).
+        for p in _mensajes_con_marcador("ALEGRA_COBRO"):
+            if p.get("registro_id") and p.get("payment_id"):
+                pagos.setdefault(p["payment_id"], {"registro_id": p["registro_id"], "monto": float(p.get("monto") or 0)})
     except Exception as e:
         log.warning(f"No se pudo leer el historial de pagos del chat: {e}")
     for ev in eventos.leer(["pago_registrado", "pago_deshecho"]):
@@ -5542,6 +5547,14 @@ def _alegra_crear(stream_id: str, draft: dict, timbrar: bool) -> None:
     """Crea la factura en Alegra tras la aprobación. Sin `timbrar` queda como borrador en Alegra;
     con `timbrar` solo si la cuenta de Alegra ya está lista (RFC, régimen, CSD). Emite [ALEGRA_CREADA]."""
     import alegra
+    # CANDADO contra duplicados: si esta SO ya tiene una factura vigente en Alegra (borrador, emitida o cobrada; no anulada ni
+    # eliminada) NO se crea otra (recargar la página o un doble clic creaba otra factura y otra Invoice espejo en 1CRM).
+    _ya = _factura_vigente_de_so((draft or {}).get("so_id") or "")
+    if _ya:
+        _alegra_msg(stream_id, f"⚠️ Esta Sales Order ya tiene la factura {_ya.get('numero') or _ya.get('alegra_id')} en Alegra "
+                               f"({_ya.get('url', '')}). No creé otra; si de verdad quieres rehacerla, elimina o anula la anterior primero.")
+        _log_stream(stream_id, "Factura Alegra duplicada evitada (la SO ya tiene una vigente)", "warn")
+        return
     if timbrar and not alegra.estado_cuenta().get("timbrado_listo"):
         timbrar = False
         _log_stream(stream_id, "La cuenta de Alegra aún no puede timbrar — se crea como borrador", "info")
@@ -5552,6 +5565,9 @@ def _alegra_crear(stream_id: str, draft: dict, timbrar: bool) -> None:
         # Espejo en 1CRM: Invoice ligada a la SO con la referencia de Alegra (cuenta por cobrar que ve Pagos).
         esp = alegra.crear_espejo_1crm(draft or {}, res)
         res["crm_invoice"] = esp
+        eventos.registrar("alegra_factura_creada", stream_id, clave=f"alegra_factura:{res.get('invoice_id')}", so_id=res.get("so_id"),
+                          registro_id=(esp or {}).get("id"), monto=res.get("total"), moneda=(draft or {}).get("moneda"),
+                          datos={"alegra_id": res.get("invoice_id"), "numero": res.get("numero"), "cliente": res.get("cliente"), "url": res.get("url")})
         _log_stream(stream_id, "Invoice espejo creada en 1CRM ✓" if esp.get("ok") else f"No se creó la Invoice en 1CRM: {esp.get('error','')}",
                     "ok" if esp.get("ok") else "error")
     supabase.table("mensajes").insert({
@@ -5569,15 +5585,44 @@ def _alegra_crear(stream_id: str, draft: dict, timbrar: bool) -> None:
             log.warning(f"No se pudo marcar facturada la SO {res.get('so_id')}: {e}")
 
 
+def _factura_vigente_de_so(so_id: str) -> dict | None:
+    """La factura de Alegra vigente de esta SO (creada por el sistema, no deshecha, y que sigue existiendo en Alegra sin estar
+    anulada), o None. Se verifica en Alegra: si alguien la eliminó o anuló allá, ya no bloquea."""
+    if not so_id:
+        return None
+    try:
+        import alegra
+        import alegra_sync   # import perezoso: alegra_sync importa este módulo
+        for aid, info in alegra_sync.facturas_vigiladas().items():
+            if info.get("so_id") != so_id:
+                continue
+            est = alegra.estado_factura(aid)
+            if est.get("ok") and est.get("estado") != "void":
+                return {"alegra_id": aid, "numero": info.get("numero"), "url": est.get("url")}
+    except Exception as e:
+        log.warning(f"_factura_vigente_de_so({so_id}): {e}")
+    return None
+
+
 def _alegra_deshacer(stream_id: str, invoice_id: str, crm_invoice_id: str = "") -> None:
     import alegra
     res = alegra.eliminar_borrador(invoice_id)
+    espejo = None
     if res.get("ok") and crm_invoice_id:
-        alegra.cancelar_espejo_1crm(crm_invoice_id)
+        espejo = alegra.cancelar_espejo_1crm(crm_invoice_id)
+    if res.get("ok"):
+        # La factura deshecha deja de vigilarse (el sincronizador la leía para siempre).
+        eventos.registrar("alegra_factura_deshecha", stream_id, clave=f"alegra_factura_deshecha:{invoice_id}", registro_id=crm_invoice_id or None,
+                          datos={"alegra_id": invoice_id})
+    aviso = ""
+    if res.get("ok") and crm_invoice_id and not (espejo or {}).get("ok"):
+        aviso = "La factura de Alegra se eliminó, pero NO pude cancelar la Invoice espejo en 1CRM: cancélala a mano."
     supabase.table("mensajes").insert({
         "stream_id": stream_id, "role": "assistant",
-        "content": "[ACCION_DESHECHA]" + json.dumps({"ok": res.get("ok"), "error": res.get("error", ""),
-                                                      "que": "la factura en borrador de Alegra"}, ensure_ascii=False),
+        "content": "[ACCION_DESHECHA]" + json.dumps({"ok": res.get("ok"), "error": res.get("error", "") or aviso,
+                                                      "que": "la factura en borrador de Alegra", "invoice_id": invoice_id,
+                                                      "crm_invoice_id": crm_invoice_id, "espejo_cancelado": bool((espejo or {}).get("ok"))},
+                                                     ensure_ascii=False),
         "procesado": True, "metadata": {"accion_deshecha": True},
     }).execute()
 

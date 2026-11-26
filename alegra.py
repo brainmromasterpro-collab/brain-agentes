@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -98,6 +99,21 @@ def _msg(data: object) -> str:
     if isinstance(data, dict):
         return str(data.get("message") or data.get("error") or data)[:400]
     return str(data)[:400]
+
+
+_multi_cache: dict = {"v": None, "t": 0.0}
+
+
+def cuenta_multimoneda() -> bool:
+    """¿La cuenta de Alegra factura en otras monedas además de MXN? (`company.multicurrency`; caché de 5 min). Si no se puede
+    saber, False: ante la duda NO se factura en otra moneda (se facturaría como pesos)."""
+    if _multi_cache["v"] is not None and time.time() - _multi_cache["t"] < 300:
+        return bool(_multi_cache["v"])
+    st, emp = _req("GET", "company")
+    v = bool(isinstance(emp, dict) and emp.get("multicurrency")) if st == 200 else False
+    if st == 200:
+        _multi_cache["v"], _multi_cache["t"] = v, time.time()
+    return v
 
 
 # ─────────────────────────────────────────────────────────────
@@ -307,8 +323,18 @@ def borrador_desde_so(so_id: str) -> dict:
     iva = round(sum(l["cantidad"] * l["precio"] * (1 - l["descuento_pct"] / 100) * l["iva_pct"] / 100 for l in lineas), 2)
 
     moneda = _codigo_moneda(so.get("currency_id") or "")
+    # MONEDA: la cuenta de Alegra solo factura en MXN salvo que tenga multimoneda. Si la SO está en USD/EUR y no se manda la
+    # moneda, Alegra la facturaría como pesos con el MISMO importe (subfacturación ~20×): se BLOQUEA en vez de avisar.
+    bloqueos: list[str] = []
+    multimoneda = cuenta_multimoneda() if configurado() else False
+    requiere_tc = False
     if moneda != "MXN":
-        avisos.append(f"La Sales Order está en {moneda}; verifica que la cuenta de Alegra tenga multimoneda activa.")
+        if not multimoneda:
+            bloqueos.append(f"La Sales Order está en {moneda} y la cuenta de Alegra solo factura en MXN (no tiene multimoneda): "
+                            f"se facturaría como pesos con el mismo importe. Activa multimoneda en Alegra o factura esta venta fuera del sistema.")
+        else:
+            requiere_tc = True
+            avisos.append(f"La Sales Order está en {moneda}: captura el tipo de cambio (MXN por 1 {moneda}) para facturarla.")
     dias = _dias_credito(so.get("terms") or "")
     hoy = datetime.date.today()
     # Datos con los que SE LE FACTURA a este cliente (de su ficha); si no hay, se deduce de las condiciones.
@@ -344,15 +370,17 @@ def borrador_desde_so(so_id: str) -> dict:
         "paymentType": pay_type, "paymentMethod": pay_method, "cfdiUse": cfdi_use,
         "facturacion_de_ficha": bool(fact),
         "lineas": lineas, "subtotal": sub, "iva": iva, "total": round(sub + iva, 2),
-        "avisos": avisos, "timbrable": bool(not avisos and cuenta.get("timbrado_listo")),
+        "avisos": avisos, "timbrable": bool(not avisos and not bloqueos and cuenta.get("timbrado_listo")),
         "cuenta_alegra": cuenta,
+        "multimoneda": multimoneda, "bloqueos": bloqueos, "puede_crear": not bloqueos,
+        "requiere_tipo_cambio": requiere_tc, "tipo_cambio": None,
     }
     borrador["cliente"]["razon_social"] = (acc.get("razon_social") or "").strip()
     # Validación fiscal contra reglas/catálogos del SAT: SIEMPRE al armar la factura.
     val = validador_sat.validar_draft(borrador)
     borrador["validacion"] = val
     borrador["avisos"] = avisos + val["errores"] + val["avisos"]
-    borrador["timbrable"] = bool(not borrador["avisos"] and cuenta.get("timbrado_listo"))
+    borrador["timbrable"] = bool(not borrador["avisos"] and not bloqueos and cuenta.get("timbrado_listo"))
     return borrador
 
 
@@ -370,6 +398,16 @@ def crear_factura(draft: dict, timbrar: bool = False) -> dict:
     if timbrar and val["errores"]:
         return {"ok": False, "validacion": val,
                 "error": "No se timbró: " + " ".join(val["errores"]) + " Corrige los datos fiscales del cliente en 1CRM o crea la factura como borrador."}
+    # Moneda (también en el servidor: el borrador pudo venir de otra versión o editarse): sin multimoneda no se factura en USD/EUR.
+    moneda = (draft.get("moneda") or "MXN").upper()
+    tipo_cambio = None
+    if moneda != "MXN":
+        if not cuenta_multimoneda():
+            return {"ok": False, "error": f"La venta está en {moneda} y la cuenta de Alegra solo factura en MXN (sin multimoneda): no se creó la "
+                                         f"factura porque saldría en pesos con el mismo importe. Activa multimoneda en Alegra."}
+        tipo_cambio = sales_order._num(draft.get("tipo_cambio"))
+        if not tipo_cambio or tipo_cambio <= 0:
+            return {"ok": False, "error": f"Falta el tipo de cambio (MXN por 1 {moneda}) para facturar en {moneda}."}
     cli = draft.get("cliente") or {}
     cliente_id = cli.get("alegra_id") or ""
     cliente_nuevo = False
@@ -413,6 +451,8 @@ def crear_factura(draft: dict, timbrar: bool = False) -> dict:
     }
     if cli.get("regimeClient"):
         body["regimeClient"] = cli["regimeClient"]
+    if tipo_cambio:
+        body["currency"] = {"code": moneda, "exchangeRate": tipo_cambio}
     if timbrar:
         body["status"] = "open"
         body["stamp"] = {"generateStamp": True, "version": "4.0"}

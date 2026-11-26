@@ -18,7 +18,9 @@ log = logging.getLogger("eventos")
 
 TABLA = "eventos_negocio"
 TIPOS = {"po_creado", "po_deshecho", "pago_registrado", "pago_deshecho",
-         "recepcion_confirmada", "recepcion_deshecha", "receiving_estado"}
+         "recepcion_confirmada", "recepcion_deshecha", "receiving_estado",
+         # Facturación con Alegra: factura creada/deshecha, cobro traído de Alegra (acumulado) y cambios de estatus.
+         "alegra_factura_creada", "alegra_factura_deshecha", "alegra_cobro", "alegra_estatus"}
 
 _sb = None
 _disponible = None          # None = aún no sabemos; True/False según el último intento
