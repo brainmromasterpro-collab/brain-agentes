@@ -62,6 +62,8 @@ supabase: Client = create_client(
     os.environ["SUPABASE_URL"],
     os.environ["SUPABASE_SERVICE_KEY"],
 )
+import eventos  # registro estructurado de eventos de negocio (tabla eventos_negocio; opcional, ver eventos.py)
+eventos.configurar(supabase)
 claude = anthropic.Anthropic(
     api_key=os.environ["ANTHROPIC_API_KEY"],
     timeout=60.0,     # corta cualquier llamada colgada a los 60s (evita "procesando" perpetuo)
@@ -4611,34 +4613,27 @@ def _procesar_captura_compra(stream_id: str, file_url: str, nombre: str = "", mi
 def _pos_vigentes() -> list:
     """POs que este sistema creó ([PO_CREADO] de CUALQUIER stream) y que no se han deshecho ([ACCION_DESHECHA] con su po_id):
     [{po_id, so_id, proveedor, partes, po_url}]. Base del candado contra duplicados."""
-    out: list = []
+    por_id: dict = {}
+    deshechos: set = set()
     try:
-        deshechos: set = set()
-        for r in (supabase.table("mensajes").select("content").ilike("content", "%ACCION_DESHECHA%").execute().data or []):
-            c = r.get("content") or ""
-            if not c.startswith("[ACCION_DESHECHA]"):
-                continue
-            try:
-                p = json.loads(c[len("[ACCION_DESHECHA]"):])
-            except Exception:
-                continue
+        for p in _mensajes_con_marcador("ACCION_DESHECHA"):
             if p.get("po_id") and p.get("ok", True):
                 deshechos.add(p["po_id"])
-        for r in (supabase.table("mensajes").select("content").ilike("content", "%PO_CREADO%").execute().data or []):
-            c = r.get("content") or ""
-            if not c.startswith("[PO_CREADO]"):
-                continue
-            try:
-                p = json.loads(c[len("[PO_CREADO]"):])
-            except Exception:
-                continue
+        for p in _mensajes_con_marcador("PO_CREADO"):
             for res in p.get("resultados", []):
-                if res.get("ok") and res.get("po_id") and res["po_id"] not in deshechos:
-                    out.append({"po_id": res["po_id"], "so_id": res.get("so_id") or "", "proveedor": res.get("proveedor", ""),
-                                "partes": res.get("partes"), "po_url": res.get("po_url", "")})
+                if res.get("ok") and res.get("po_id"):
+                    por_id[res["po_id"]] = {"po_id": res["po_id"], "so_id": res.get("so_id") or "", "proveedor": res.get("proveedor", ""),
+                                            "partes": res.get("partes"), "po_url": res.get("po_url", "")}
     except Exception as e:
-        log.warning(f"_pos_vigentes: {e}")
-    return out
+        log.warning(f"_pos_vigentes (mensajes): {e}")
+    for ev in eventos.leer(["po_creado", "po_deshecho"]):
+        if ev["tipo"] == "po_deshecho" and ev.get("po_id"):
+            deshechos.add(ev["po_id"])
+        elif ev["tipo"] == "po_creado" and ev.get("po_id"):
+            d = ev.get("datos") or {}
+            por_id.setdefault(ev["po_id"], {"po_id": ev["po_id"], "so_id": ev.get("so_id") or "", "proveedor": d.get("proveedor", ""),
+                                            "partes": d.get("partes"), "po_url": d.get("po_url", "")})
+    return [v for pid, v in por_id.items() if pid not in deshechos]
 
 
 def _po_duplicado(draft: dict) -> dict | None:
@@ -4690,6 +4685,10 @@ def _crear_po_confirmado(stream_id: str, grupos: list) -> None:
         resultados.append(res)
         if res.get("ok"):
             _log_stream(stream_id, "Purchase Order + cuenta por pagar creados ✓", "ok")
+            eventos.registrar("po_creado", stream_id, clave=f"po_creado:{res.get('po_id')}", po_id=res.get("po_id"),
+                              bill_id=res.get("bill_id"), so_id=res.get("so_id"), monto=res.get("total"), moneda=res.get("moneda"),
+                              datos={"proveedor": res.get("proveedor"), "partes": res.get("partes"), "po_url": res.get("po_url"),
+                                     "po_nombre": res.get("po_nombre"), "iva": res.get("iva")})
             if res.get("lineas_creadas") != res.get("lineas_esperadas"):
                 _log_stream(stream_id, f"⚠ El PO quedó con {res.get('lineas_creadas')} de {res.get('lineas_esperadas')} líneas: revísalo en 1CRM", "warn")
             _cap = _archivo_reciente(stream_id, "[COTEJO_PROVEEDOR]", lambda p: (p.get("captura") or {}).get("archivo_url"))
@@ -4732,41 +4731,54 @@ def _bajar_imagenes(file_url: str, nombre: str = "", mime: str = "", max_paginas
     return [data]
 
 
-def _pagado_previo_map() -> dict:
-    """Suma lo YA pagado de cada Bill/Invoice según el historial de [PAGO_REGISTRADO] de
-    CUALQUIER stream — a diferencia de PO/SO (que siempre viven en un solo stream), un Bill/
-    Invoice es alcanzable tanto desde 'compras' como desde 'pagos', así que hay que escanear
-    globalmente, no solo este stream_id. Resta lo que se haya deshecho después ([ACCION_DESHECHA]
-    con el mismo payment_id). Devuelve {registro_id: monto_acumulado}."""
-    acumulado: dict = {}
+def _mensajes_con_marcador(marcador: str, stream_id: str = "") -> list:
+    """Payloads JSON de los mensajes del chat que empiezan con `[MARCADOR]` (de un stream o de todos)."""
+    out: list = []
+    q = supabase.table("mensajes").select("content,created_at").ilike("content", f"%{marcador}%")
+    if stream_id:
+        q = q.eq("stream_id", stream_id)
+    for r in (q.order("created_at").execute().data or []):
+        c = r.get("content") or ""
+        if not c.startswith(f"[{marcador}]"):
+            continue
+        try:
+            p = json.loads(c[len(marcador) + 2:])
+        except Exception:
+            continue
+        if isinstance(p, dict):
+            p["_ts"] = r.get("created_at") or ""
+            out.append(p)
+    return out
+
+
+def _pagos_vigentes() -> dict:
+    """{payment_id: {registro_id, monto}} de los pagos registrados y NO deshechos, juntando los mensajes del chat
+    ([PAGO_REGISTRADO] / [ACCION_DESHECHA]) y el registro de eventos (eventos_negocio); se deduplica por payment_id."""
+    pagos: dict = {}
+    deshechos: set = set()
     try:
-        deshechos: set = set()
-        rows_d = supabase.table("mensajes").select("content").ilike("content", "%ACCION_DESHECHA%").execute()
-        for r in (rows_d.data or []):
-            content = r.get("content") or ""
-            if not content.startswith("[ACCION_DESHECHA]"):
-                continue
-            try:
-                p = json.loads(content[len("[ACCION_DESHECHA]"):])
-            except Exception:
-                continue
+        for p in _mensajes_con_marcador("ACCION_DESHECHA"):
             if p.get("que") == "el pago registrado" and p.get("payment_id"):
                 deshechos.add(p["payment_id"])
-
-        rows = supabase.table("mensajes").select("content").ilike("content", "%PAGO_REGISTRADO%").execute()
-        for r in (rows.data or []):
-            content = r.get("content") or ""
-            if not content.startswith("[PAGO_REGISTRADO]"):
-                continue
-            try:
-                p = json.loads(content[len("[PAGO_REGISTRADO]"):])
-            except Exception:
-                continue
-            if not p.get("ok") or not p.get("registro_id") or p.get("payment_id") in deshechos:
-                continue
-            acumulado[p["registro_id"]] = acumulado.get(p["registro_id"], 0) + float(p.get("monto") or 0)
+        for p in _mensajes_con_marcador("PAGO_REGISTRADO"):
+            if p.get("ok") and p.get("registro_id") and p.get("payment_id"):
+                pagos[p["payment_id"]] = {"registro_id": p["registro_id"], "monto": float(p.get("monto") or 0)}
     except Exception as e:
-        log.warning(f"No se pudo leer historial global de pagos: {e}")
+        log.warning(f"No se pudo leer el historial de pagos del chat: {e}")
+    for ev in eventos.leer(["pago_registrado", "pago_deshecho"]):
+        if ev["tipo"] == "pago_deshecho" and ev.get("payment_id"):
+            deshechos.add(ev["payment_id"])
+        elif ev["tipo"] == "pago_registrado" and ev.get("payment_id") and ev.get("registro_id"):
+            pagos.setdefault(ev["payment_id"], {"registro_id": ev["registro_id"], "monto": float(ev.get("monto") or 0)})
+    return {pid: v for pid, v in pagos.items() if pid not in deshechos}
+
+
+def _pagado_previo_map() -> dict:
+    """Suma lo YA pagado de cada Bill/Invoice (cualquier stream: un Bill/Invoice es alcanzable desde 'compras' y desde 'pagos'),
+    sin los pagos deshechos. Devuelve {registro_id: monto_acumulado}. Fuente: mensajes del chat + eventos_negocio."""
+    acumulado: dict = {}
+    for v in _pagos_vigentes().values():
+        acumulado[v["registro_id"]] = acumulado.get(v["registro_id"], 0) + v["monto"]
     return acumulado
 
 
@@ -4833,6 +4845,11 @@ def _confirmar_pago(stream_id: str, tipo: str, registro_id: str, monto: float, d
     import pagos
     _log_stream(stream_id, "Registrando pago…", "info")
     res = pagos.registrar_pago(tipo, registro_id, monto, datos_comprobante)
+    if res.get("ok") and res.get("payment_id"):
+        eventos.registrar("pago_registrado", stream_id, clave=f"pago:{res['payment_id']}", registro_id=registro_id,
+                          payment_id=res["payment_id"], monto=monto, moneda=res.get("moneda") or (datos_comprobante or {}).get("moneda"),
+                          datos={"tipo": tipo, "referencia": (datos_comprobante or {}).get("referencia", ""),
+                                 "fecha": (datos_comprobante or {}).get("fecha", "")})
     supabase.table("mensajes").insert({
         "stream_id": stream_id, "role": "assistant",
         "content": "[PAGO_REGISTRADO]" + json.dumps(res, ensure_ascii=False),
@@ -4899,24 +4916,37 @@ def _recibido_previo_po(stream_id: str, po_id: str) -> dict:
     Fuente confiable (igual criterio que _procesar_estado_operativo): el historial de mensajes,
     no un scan de 1CRM."""
     acumulado: dict = {}
-    try:
-        rows = (supabase.table("mensajes").select("content")
-                .eq("stream_id", stream_id).ilike("content", "%RECEIVING_CONFIRMADO%").execute())
-        for r in (rows.data or []):
-            content = r.get("content") or ""
-            if not content.startswith("[RECEIVING_CONFIRMADO]"):
-                continue
-            try:
-                payload = json.loads(content[len("[RECEIVING_CONFIRMADO]"):])
-            except Exception:
-                continue
-            if payload.get("po_id") != po_id or not payload.get("ok"):
-                continue
-            for pc, cant in (payload.get("cantidades") or {}).items():
-                acumulado[pc] = acumulado.get(pc, 0) + (cant or 0)
-    except Exception as e:
-        log.warning(f"No se pudo leer historial de recepciones para PO {po_id}: {e}")
+    for ent in _recepciones_vigentes(po_id, stream_id):
+        for pc, cant in (ent.get("cantidades") or {}).items():
+            acumulado[pc] = acumulado.get(pc, 0) + (cant or 0)
     return acumulado
+
+
+def _recepciones_vigentes(po_id: str, stream_id: str = "") -> list:
+    """Entregas CONFIRMADAS de un PO y no deshechas: [{recepcion_id, cantidades, completo}]. Une los mensajes del chat
+    ([RECEIVING_CONFIRMADO]) con el registro de eventos y deduplica por `recepcion_id`. Cada entrega nueva trae su
+    recepcion_id y su «deshacer» lo referencia; (antes una recepción deshecha seguía contando como recibida y no se podía
+    volver a recibir esa cantidad). Las entregas viejas sin id solo salen de los mensajes y no se pueden deshacer así."""
+    entregas: dict = {}
+    deshechas: set = set()
+    try:
+        for p in _mensajes_con_marcador("RECEIVING_CONFIRMADO", stream_id):
+            if p.get("po_id") == po_id and p.get("ok"):
+                entregas[p.get("recepcion_id") or f"msg:{p.get('_ts')}"] = {
+                    "recepcion_id": p.get("recepcion_id") or "", "cantidades": p.get("cantidades") or {}, "completo": bool(p.get("completo"))}
+        for p in _mensajes_con_marcador("ACCION_DESHECHA", stream_id):
+            if p.get("recepcion_id"):
+                deshechas.add(p["recepcion_id"])
+    except Exception as e:
+        log.warning(f"No se pudo leer el historial de recepciones del PO {po_id}: {e}")
+    for ev in eventos.leer(["recepcion_confirmada", "recepcion_deshecha"], po_id=po_id):
+        if ev["tipo"] == "recepcion_deshecha" and ev.get("recepcion_id"):
+            deshechas.add(ev["recepcion_id"])
+        elif ev["tipo"] == "recepcion_confirmada" and ev.get("recepcion_id"):
+            d = ev.get("datos") or {}
+            entregas.setdefault(ev["recepcion_id"], {"recepcion_id": ev["recepcion_id"], "cantidades": d.get("cantidades") or {},
+                                                     "completo": bool(d.get("completo"))})
+    return [e for k, e in entregas.items() if (e.get("recepcion_id") or "") not in deshechas]
 
 
 def _receivings_activos(stream_id: str) -> list:
@@ -4925,30 +4955,29 @@ def _receivings_activos(stream_id: str) -> list:
     po_id (estatus esperando/en_transito) y se descartan los que ya tengan un [RECEIVING_CONFIRMADO]
     con completo=True. El [RECEIVING_ESTADO] guarda el packing list de referencia y el contexto del
     PO/SO — no hay que volver a pegarle a 1CRM."""
-    estados: dict = {}
-    completos: set = set()
+    def _t(s: str):
+        try:
+            return datetime.fromisoformat((s or "").replace("Z", "+00:00"))
+        except Exception:
+            return datetime.min.replace(tzinfo=timezone.utc)
+
+    candidatos: list = []   # (momento, estado): mensajes del chat + registro de eventos
     try:
-        rows = (supabase.table("mensajes").select("content")
-                .eq("stream_id", stream_id).ilike("content", "%RECEIVING_%")
-                .order("created_at").execute())
-        for r in (rows.data or []):
-            content = r.get("content") or ""
-            if content.startswith("[RECEIVING_ESTADO]"):
-                try:
-                    p = json.loads(content[len("[RECEIVING_ESTADO]"):])
-                except Exception:
-                    continue
-                if p.get("po_id"):
-                    estados[p["po_id"]] = p  # asc -> el último gana
-            elif content.startswith("[RECEIVING_CONFIRMADO]"):
-                try:
-                    p = json.loads(content[len("[RECEIVING_CONFIRMADO]"):])
-                except Exception:
-                    continue
-                if p.get("po_id") and p.get("completo"):
-                    completos.add(p["po_id"])
+        for p in _mensajes_con_marcador("RECEIVING_ESTADO", stream_id):
+            if p.get("po_id"):
+                candidatos.append((_t(p.get("_ts", "")), p))
     except Exception as e:
         log.warning(f"No se pudieron leer los receivings activos de {stream_id}: {e}")
+    for ev in eventos.leer(["receiving_estado"], stream_id=stream_id):
+        d = dict(ev.get("datos") or {})
+        d.setdefault("po_id", ev.get("po_id"))
+        if d.get("po_id"):
+            candidatos.append((_t(ev.get("created_at", "")), d))
+    estados: dict = {}
+    for _, p in sorted(candidatos, key=lambda x: x[0]):
+        estados[p["po_id"]] = p  # el más reciente gana
+    # Un receiving termina cuando alguna de sus entregas VIGENTES (no deshechas) lo completó.
+    completos = {pid for pid in estados if any(e.get("completo") for e in _recepciones_vigentes(pid, stream_id))}
     return [e for pid, e in estados.items() if pid not in completos]
 
 
@@ -5115,6 +5144,7 @@ def _activar_receiving(stream_id: str, po_id: str, candidato: dict, doc: dict | 
     }
     if tracking:
         _anotar_tracking(stream_id, po_id, tracking)
+    eventos.registrar("receiving_estado", stream_id, po_id=po_id, datos=estado)
     supabase.table("mensajes").insert({
         "stream_id": stream_id, "role": "assistant",
         "content": "[RECEIVING_ESTADO]" + json.dumps(estado, ensure_ascii=False),
@@ -5148,6 +5178,7 @@ def _marcar_en_transito(stream_id: str, po_id: str, tracking: str, file_url: str
                 "packing_list": None, "lineas_po": (p or {}).get("lineas", [])}
     _anotar_tracking(stream_id, po_id, tracking)
     estado = {**base, "estatus": "en_transito", "tracking": tracking}
+    eventos.registrar("receiving_estado", stream_id, po_id=po_id, datos=estado)
     supabase.table("mensajes").insert({
         "stream_id": stream_id, "role": "assistant",
         "content": "[RECEIVING_ESTADO]" + json.dumps(estado, ensure_ascii=False),
@@ -5223,6 +5254,12 @@ def _confirmar_recepcion_checklist(stream_id: str, po_id: str, cantidades: dict,
     res["cantidades"] = cantidades_compactas
     res["cantidades_legibles"] = cantidades
     res["estado_anterior"] = estado_anterior
+    if res.get("ok"):
+        # Identificador de ESTA entrega: el «deshacer» lo referencia para restarla del acumulado (viaja en el mensaje y en el evento).
+        res["recepcion_id"] = uuid.uuid4().hex
+        eventos.registrar("recepcion_confirmada", stream_id, clave=f"recepcion:{res['recepcion_id']}", po_id=po_id,
+                          recepcion_id=res["recepcion_id"],
+                          datos={"cantidades": cantidades_compactas, "completo": bool(res.get("completo")), "estado_anterior": estado_anterior})
     supabase.table("mensajes").insert({
         "stream_id": stream_id, "role": "assistant",
         "content": "[RECEIVING_CONFIRMADO]" + json.dumps(res, ensure_ascii=False),
@@ -5256,17 +5293,20 @@ def _confirmar_recepcion_checklist(stream_id: str, po_id: str, cantidades: dict,
         }).execute()
 
 
-def _deshacer_receiving(stream_id: str, po_id: str, cantidades: dict, estado_anterior: str) -> None:
+def _deshacer_receiving(stream_id: str, po_id: str, cantidades: dict, estado_anterior: str, recepcion_id: str = "") -> None:
     """Deshace UNA entrega específica (no todo el PO). `cantidades` viene con claves YA compactadas
-    (el widget reenvía el `cantidades` de [RECEIVING_CONFIRMADO])."""
+    (el widget reenvía el `cantidades` de [RECEIVING_CONFIRMADO]). `recepcion_id` identifica la entrega: así deja de contar
+    como recibida (antes una recepción deshecha seguía sumando al acumulado del PO)."""
     try:
         import compra_proveedor
     except Exception:
         return
     res = compra_proveedor.deshacer_recepcion_parcial(po_id, cantidades, estado_anterior)
+    if res.get("ok") and recepcion_id:
+        eventos.registrar("recepcion_deshecha", stream_id, clave=f"recepcion_deshecha:{recepcion_id}", po_id=po_id, recepcion_id=recepcion_id)
     supabase.table("mensajes").insert({
         "stream_id": stream_id, "role": "assistant",
-        "content": "[ACCION_DESHECHA]" + json.dumps({**res, "que": "esta recepción"}, ensure_ascii=False),
+        "content": "[ACCION_DESHECHA]" + json.dumps({**res, "que": "esta recepción", "po_id": po_id, "recepcion_id": recepcion_id}, ensure_ascii=False),
         "procesado": True, "metadata": {"accion_deshecha": True},
     }).execute()
     _log_stream(stream_id, "Recepción deshecha ✓" if res.get("ok") else "No se pudo deshacer", "ok" if res.get("ok") else "error")
@@ -5293,6 +5333,8 @@ def _deshacer_po(stream_id: str, po_id: str, bill_id: str) -> None:
         return
     _log_stream(stream_id, "Deshaciendo Purchase Order + cuenta por pagar…", "info")
     res = compra_proveedor.deshacer_po_y_ap(po_id, bill_id)
+    if res.get("ok"):
+        eventos.registrar("po_deshecho", stream_id, clave=f"po_deshecho:{po_id}", po_id=po_id, bill_id=bill_id or None)
     supabase.table("mensajes").insert({
         "stream_id": stream_id, "role": "assistant",
         "content": "[ACCION_DESHECHA]" + json.dumps({**res, "que": "Purchase Order y cuenta por pagar", "po_id": po_id, "bill_id": bill_id}, ensure_ascii=False),
@@ -5307,6 +5349,8 @@ def _deshacer_pago(stream_id: str, payment_id: str) -> None:
     contra el saldo restante para siempre."""
     import pagos
     res = pagos.deshacer_pago(payment_id)
+    if res.get("ok"):
+        eventos.registrar("pago_deshecho", stream_id, clave=f"pago_deshecho:{payment_id}", payment_id=payment_id)
     supabase.table("mensajes").insert({
         "stream_id": stream_id, "role": "assistant",
         "content": "[ACCION_DESHECHA]" + json.dumps({**res, "que": "el pago registrado", "payment_id": payment_id}, ensure_ascii=False),
@@ -6026,7 +6070,7 @@ def _manejar_compras(msg: dict, stream_id: str, contenido: str, _md0: dict) -> b
         return True
     if _md0.get("receiving_action") == "deshacer":
         _deshacer_receiving(stream_id, _md0.get("po_id", ""), _md0.get("cantidades") or {},
-                            _md0.get("estado_anterior", ""))
+                            _md0.get("estado_anterior", ""), _md0.get("recepcion_id", ""))
         return True
     if _md0.get("cancelar_accion"):
         supabase.table("mensajes").insert({

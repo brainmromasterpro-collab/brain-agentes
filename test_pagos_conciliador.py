@@ -1,6 +1,7 @@
 """Conciliador de pagos: cotejo por monto Y moneda, validación de que el archivo sea un pago, saldo ajustado por pagos previos,
 aviso de sobrepago y defensa al registrar. (Sin tocar 1CRM ni Supabase: todo simulado.)"""
 import agente_chat as ac
+ac.eventos.configurar(None)   # las pruebas NUNCA escriben/leen el registro de eventos real
 import pagos
 import sales_order as so
 

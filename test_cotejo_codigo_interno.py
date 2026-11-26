@@ -1,6 +1,7 @@
 """Cotejo PO ↔ cotización cuando el cliente usa SU código interno (PIN.140242) y el modelo real (CSMD-20BT3ATT3) viene en
 la descripción del PO: con el precio igual cuenta como coincidencia de parte y precio — no es «ambiguo» ni «Verificar»."""
 import agente_chat  # carga el entorno
+agente_chat.eventos.configurar(None)
 import sales_order as so
 
 

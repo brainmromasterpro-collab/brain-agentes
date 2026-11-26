@@ -2,6 +2,7 @@
 «Kmac Alloy Steel Set Screws, Brass Tip, 5/16-18 x 1/2"» ↔ SO «Tornillo opresor 5/16-18 x 1/2" Acero con punta de latón»).
 La IA se simula; lo que se prueba es la barrera de especificaciones y el uso de su respuesta."""
 import agente_chat  # carga el entorno
+agente_chat.eventos.configurar(None)
 import compra_proveedor as cp
 import sales_order as so
 

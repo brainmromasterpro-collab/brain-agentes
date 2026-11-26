@@ -1,5 +1,6 @@
 """El PO y su Bill deben quedar con los términos del PROVEEDOR en 1CRM aunque 1CRM los pise con los de la SO ligada."""
 import agente_chat  # carga el entorno
+agente_chat.eventos.configurar(None)
 import compra_proveedor as cp
 import sales_order as so
 

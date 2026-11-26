@@ -2,6 +2,7 @@
 import json
 
 import agente_chat as ac
+ac.eventos.configurar(None)   # las pruebas NUNCA escriben/leen el registro de eventos real
 import compra_proveedor as cp
 import pagos
 import sales_order as so

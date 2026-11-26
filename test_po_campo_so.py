@@ -1,5 +1,6 @@
 """El PO del cliente guardado en Documentos también debe quedar en el campo «SalesOrder» (SalesOrder_id) de la SO."""
 import agente_chat  # carga el entorno
+agente_chat.eventos.configurar(None)
 import crm_documentos as cd
 
 SO = {"SalesOrder_id": ""}

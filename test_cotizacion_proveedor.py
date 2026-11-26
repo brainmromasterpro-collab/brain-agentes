@@ -2,6 +2,7 @@
 Casos reales: «Revised PI.pdf» (proforma de ELECTRAPOTHIKI → debe ir a cotejo con SO, no a pago) y un pedido de eBay (tornillos
 Kmac, sin coincidencia con ningún PO ni SO → debe preguntar, no abrir «tracking» con POs al azar)."""
 import agente_chat as ac
+ac.eventos.configurar(None)   # las pruebas NUNCA escriben/leen el registro de eventos real
 import compra_proveedor as cp
 import sales_order as so
 
