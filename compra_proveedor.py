@@ -125,23 +125,45 @@ def _terminos_para_po(cuenta_full: dict) -> str:
     return ""
 
 
-def _terminos_proveedor(nombre: str) -> str:
-    """Condiciones de pago pactadas con el PROVEEDOR (el trato del PO es con él). Vacío si el
-    proveedor no existe aún en 1CRM o no tiene términos configurados."""
+def _cuenta_proveedor(nombre: str) -> dict:
+    """Registro completo de la cuenta Supplier con ESE nombre exacto; {} si no existe o falla la consulta."""
     nombre = (nombre or "").strip()
     if not nombre:
-        return ""
+        return {}
     try:
         data = sales_order._crm_get("data/Account", {
             "filters[account_type]": "Supplier", "filter_text": nombre, "limit": 10})
         n = sales_order._norm(nombre)
         for r in data.get("records", []):
             if sales_order._norm(r.get("name", "")) == n:
-                full = sales_order._crm_get(f"data/Account/{r['id']}").get("record", {})
-                return _terminos_para_po(full)
+                return sales_order._crm_get(f"data/Account/{r['id']}").get("record", {})
     except Exception:
         pass
-    return ""
+    return {}
+
+
+def _terminos_proveedor(nombre: str) -> str:
+    """Condiciones de pago pactadas con el PROVEEDOR (el trato del PO es con él). Vacío si el
+    proveedor no existe aún en 1CRM o no tiene términos configurados."""
+    full = _cuenta_proveedor(nombre)
+    return _terminos_para_po(full) if full else ""
+
+
+_PAISES_NACIONALES = {"MEXICO", "MX", "MEX"}
+
+
+def proveedor_extranjero(nombre: str, moneda: str = "") -> tuple:
+    """(es_extranjero, motivo). Un proveedor del extranjero (eBay, Digi-Key, un distribuidor griego…) no cobra IVA
+    mexicano: su PO va sin IVA, igual que su Bill. Criterio: el PAÍS de su cuenta en 1CRM si está capturado; si no (42 de 77
+    proveedores no lo tienen, incluidos eBay y Amazon USA), la moneda del PO: USD/EUR = extranjero, MXN = nacional."""
+    full = _cuenta_proveedor(nombre)
+    pais = sales_order._norm(full.get("billing_address_country") or full.get("shipping_address_country") or "")
+    if pais:
+        return pais not in _PAISES_NACIONALES, f"país del proveedor: {pais.title()}"
+    moneda = (moneda or "").upper()
+    if moneda and moneda != "MXN":
+        return True, f"sin país en 1CRM; paga en {moneda}"
+    return False, "proveedor nacional" if moneda == "MXN" else "sin país ni moneda"
 
 
 _PALABRAS_LEGALES = {"SA", "S", "A", "DE", "CV", "RL", "SAPI", "LLC", "INC", "LTD", "GMBH", "CO", "CORP", "AG", "BV", "SRL",
@@ -264,7 +286,10 @@ def _so_detalle(so_id: str) -> dict:
     }
 
 
-def _mapa_ya_comprado(limite: int = 30) -> dict:
+_CACHE_PO_SO: dict = {}   # po_id → (from_so_id, nombre): el from_so_id de un PO no cambia, así no se repiten los GET de detalle
+
+
+def _mapa_ya_comprado(limite: int = 80) -> dict:
     """Mapa {so_id: {id, nombre, url}} de PurchaseOrders recientes que ya están ligados a una
     Sales Order, para marcar "ya comprado". LIMITACIÓN CONOCIDA: `filters[from_so_id]` de la API
     de 1CRM NO filtra de verdad (verificado en vivo — devuelve el mismo set sin importar el valor,
@@ -279,11 +304,15 @@ def _mapa_ya_comprado(limite: int = 30) -> dict:
         po_id = po.get("id")
         if not po_id:
             continue
-        d = sales_order._crm_get(f"data/PurchaseOrder/{po_id}")
-        rec = d.get("record", d)
-        so_id = rec.get("from_so_id")
+        if po_id in _CACHE_PO_SO:
+            so_id, nombre_po = _CACHE_PO_SO[po_id]
+        else:
+            d = sales_order._crm_get(f"data/PurchaseOrder/{po_id}")
+            rec = d.get("record", d)
+            so_id, nombre_po = rec.get("from_so_id"), rec.get("name", "")
+            _CACHE_PO_SO[po_id] = (so_id, nombre_po)
         if so_id and so_id not in mapa:
-            mapa[so_id] = {"id": po_id, "nombre": rec.get("name", ""),
+            mapa[so_id] = {"id": po_id, "nombre": nombre_po,
                            "url": f"{CRM_BASE}/index.php?module=PurchaseOrders&action=DetailView&record={po_id}"}
     return mapa
 
@@ -566,7 +595,7 @@ def buscar_sales_orders_candidatas(links_data: list[dict]) -> dict:
         # Proveedor sugerido = dominio del primer link (normalmente todos vienen del mismo
         # marketplace en una sola compra); el usuario lo puede corregir en el widget.
         proveedor_sugerido = (links[0].get("proveedor") or _proveedor_de_url(links[0].get("url", ""))) if links else ""
-        cods = {(l.get("moneda") or "").upper() for l in links if l.get("moneda")}
+        cods = {normalizar_moneda(l.get("moneda")) for l in links if normalizar_moneda(l.get("moneda"))}
         moneda_po = _monedas_crm().get(next(iter(cods))) if len(cods) == 1 else None
         proveedor_leido = proveedor_sugerido
         # El proveedor puede estar en el CRM con otro nombre (el documento dice «ELECTRAPOTHIKI S.A.», la cuenta se
@@ -579,9 +608,15 @@ def buscar_sales_orders_candidatas(links_data: list[dict]) -> dict:
         # trae: se proponen esos, y se ven en el previo marcados como «del documento».
         if not terminos_g and terminos_doc:
             terminos_g = terminos_doc
+        extr, extr_motivo = proveedor_extranjero(proveedor_sugerido, moneda_po["codigo"] if moneda_po else "")
         lineas_sugeridas = [{
             "name": l.get("nombre") or l.get("descripcion_so") or "Producto",
-            "mfr_part_no": l.get("part_number") or l.get("part_number_so") or _modelo_en_titulo(l),
+            # Si la coincidencia con la venta NO fue por número de parte (IA, descripción, prefijo…), el número del proveedor
+            # puede ser solo un código suyo (p. ej. el nº de anuncio de eBay): se usa el de la VENTA, que es el del catálogo
+            # (así la recepción encuentra el producto y suma stock). Con match exacto son el mismo.
+            "mfr_part_no": (l.get("part_number_so") if (l.get("tipo_match") in ("ia", "descripcion", "parcial", "similar", "precio")
+                                                        and l.get("part_number_so"))
+                            else (l.get("part_number") or l.get("part_number_so") or _modelo_en_titulo(l))),
             # Se compra lo que pide la línea de la SO (antes siempre 1); editable en el borrador.
             "quantity": l.get("cantidad") or l.get("cantidad_so") or 1,
             "unit_price": sales_order._num(l.get("precio_costo")) or 0,
@@ -594,8 +629,14 @@ def buscar_sales_orders_candidatas(links_data: list[dict]) -> dict:
             "cliente": detalle["cliente"],
             # La moneda del PO es la del PROVEEDOR (en la que se paga el link, ej. eBay en USD), no
             # la de la Sales Order del cliente (puede ser MXN) — mismo criterio que las condiciones.
-            "currency_id": moneda_po["id"] if moneda_po else detalle["currency_id"],
+            # Si el proveedor no declara moneda NO se usa la de la venta en silencio (el precio de un proveedor en USD se
+            # guardaba como MXN): queda vacía y el widget exige elegirla.
+            "currency_id": moneda_po["id"] if moneda_po else "",
+            "sin_moneda": not moneda_po,
             "moneda_codigo": moneda_po["codigo"] if moneda_po else "",
+            # IVA de las líneas del PO: proveedor extranjero = sin IVA (igual que su Bill); nacional = perfil fiscal del cliente.
+            "proveedor_extranjero": extr,
+            "iva_texto": (f"Sin IVA ({extr_motivo})" if extr else "IVA según el perfil fiscal de la cuenta del cliente"),
             "moneda_so_id": detalle["currency_id"],
             "monedas_opciones": list(_monedas_crm().values()),
             "terminos_pago": terminos_g,
@@ -721,6 +762,13 @@ def crear_po_y_ap(draft: dict) -> dict:
     lineas = draft.get("lineas") or []
     if not lineas:
         return {"error": "faltan líneas para crear la orden de compra"}
+    # Validaciones ANTES de escribir nada: moneda elegida y cantidad/precio > 0 en cada línea.
+    if not (draft.get("currency_id") or "").strip():
+        return {"error": "falta la moneda del proveedor: elígela en el previo (el precio del proveedor no debe guardarse en la moneda de la venta por defecto)"}
+    malas = [(ln.get("name") or ln.get("nombre") or "Producto")[:40] for ln in lineas
+             if not ((sales_order._num(ln.get("quantity")) or 0) > 0 and (sales_order._num(ln.get("unit_price") or ln.get("precio_costo")) or 0) > 0)]
+    if malas:
+        return {"error": f"cantidad y precio deben ser mayores a cero en cada línea (revisa: {', '.join(malas)})"}
     supplier_id = _buscar_o_crear_proveedor(draft.get("proveedor_nombre", ""))
     if not supplier_id:
         return {"error": "no se pudo resolver ni dar de alta el proveedor"}
@@ -775,7 +823,16 @@ def crear_po_y_ap(draft: dict) -> dict:
     if not po_id:
         return {"error": f"no se pudo crear el Purchase Order: {r}"}
 
-    _crear_lineas_po(po_id, currency_id, lineas, draft.get("tax_code_id", ""))
+    # IVA: un proveedor extranjero no cobra IVA mexicano → líneas sin impuesto (el PO cuadra con su Bill); uno nacional
+    # lleva el perfil fiscal del cliente de la venta.
+    moneda_codigo = next((k for k, m in _monedas_crm().items() if m.get("id") == currency_id), "")
+    extranjero, motivo_ext = proveedor_extranjero(draft.get("proveedor_nombre", ""), moneda_codigo)
+    n_lineas = _crear_lineas_po(po_id, currency_id, lineas, "" if extranjero else draft.get("tax_code_id", ""))
+    if n_lineas != len(lineas):
+        log.error(f"PO {po_id}: se crearon {n_lineas} de {len(lineas)} líneas")
+    if n_lineas == 0:
+        sales_order._crm_delete("PurchaseOrder", po_id)   # un PO sin líneas no sirve: no se deja a medias
+        return {"error": "no se pudieron crear las líneas del Purchase Order; no se creó nada"}
 
     bill_payload = {
         "name": f"AP — {draft.get('proveedor_nombre','')} — {nombre_po}".strip(" —"),
@@ -827,6 +884,11 @@ def crear_po_y_ap(draft: dict) -> dict:
         "so_url": f"{CRM_BASE}/index.php?module=SalesOrders&action=DetailView&record={so_id}" if so_id else None,
         "proveedor": draft.get("proveedor_nombre", ""),
         "total": total,
+        "moneda": moneda_codigo,
+        "po_nombre": nombre_po,
+        "partes": list(dict.fromkeys(partes)),
+        "lineas_creadas": n_lineas, "lineas_esperadas": len(lineas),
+        "iva": f"sin IVA ({motivo_ext})" if extranjero else "IVA según el perfil fiscal del cliente",
         "terms": terms_guardados["po"],
         "bill_terms": terms_guardados["bill"],
         "bill_due_date": bill_payload["due_date"],
@@ -961,6 +1023,10 @@ def registrar_tracking(po_id: str, tracking: str) -> dict:
         return {"error": f"no encontré el Purchase Order {po_id}"}
     desc_actual = (rec.get("description") or "").strip()
     nota = f"Tracking: {tracking}"
+    if nota in desc_actual:
+        # Ya estaba anotada (activar con guía y luego marcar en tránsito la mandaba dos veces): no se duplica.
+        return {"ok": True, "po_id": po_id,
+                "po_url": f"{CRM_BASE}/index.php?module=PurchaseOrders&action=DetailView&record={po_id}", "tracking": tracking, "ya_estaba": True}
     nueva_desc = f"{desc_actual}\n{nota}" if desc_actual else nota
     r = sales_order._crm_patch("PurchaseOrder", po_id, {"description": nueva_desc})
     return {"ok": "error" not in r, "po_id": po_id,
@@ -1096,9 +1162,27 @@ def confirmar_recepcion_parcial(po_id: str, cantidades_esta_entrega: dict[str, f
     if not rec.get("id"):
         return {"error": f"no encontré el Purchase Order {po_id}"}
 
+    # 1) VALIDAR todo antes de tocar el stock: no se recibe más de lo pedido (hay que ajustar primero el PO si el
+    #    proveedor mandó de más) ni cantidades que no son de ninguna línea del PO.
+    lineas = rec.get("line_items") or []
+    pcs_po = {sales_order._compact(li.get("mfr_part_no") or "") for li in lineas}
+    ajenas = [pc for pc, c in cantidades_esta_entrega.items() if (c or 0) > 0 and pc not in pcs_po]
+    if ajenas:
+        return {"error": f"estas partes no están en el PO: {', '.join(ajenas)}"}
+    excesos = []
+    for li in lineas:
+        pc = sales_order._compact(li.get("mfr_part_no") or "")
+        esperado = sales_order._num(li.get("quantity")) or 0
+        previo = ya_recibido_previo.get(pc, 0) or 0
+        esta = cantidades_esta_entrega.get(pc, 0) or 0
+        if esta and previo + esta > esperado + 1e-9:
+            excesos.append(f"{li.get('mfr_part_no') or li.get('name', '')}: pedido {esperado:g}, ya recibido {previo:g}, esta entrega {esta:g}")
+    if excesos:
+        return {"error": "esa recepción pasaría lo pedido (" + "; ".join(excesos) + "). Si el proveedor mandó de más, ajusta primero el PO."}
+
     ajustes: list = []
     completo = True
-    for li in (rec.get("line_items") or []):
+    for li in lineas:
         pn = li.get("mfr_part_no") or ""
         pc = sales_order._compact(pn)
         esperado = sales_order._num(li.get("quantity")) or 0
@@ -1113,6 +1197,12 @@ def confirmar_recepcion_parcial(po_id: str, cantidades_esta_entrega: dict[str, f
     if completo:
         r = sales_order._crm_patch("PurchaseOrder", po_id, {"shipping_stage": "Received"})
         ok, shipping_stage = ("error" not in r), "Received"
+        if not ok:
+            # No se deja el stock sumado con el PO sin cerrar (un reintento lo sumaría otra vez): se revierte.
+            for a in ajustes:
+                if a.get("ok") and a.get("delta"):
+                    _ajustar_stock(a["part_number"], -a["delta"])
+            return {"error": f"no pude marcar el PO como Received ({r}); revertí el stock sumado", "po_id": po_id}
     else:
         # Entrega parcial: el PO nativo se queda como está — el "parcial" es estatus derivado.
         ok, shipping_stage = True, stage_previo
@@ -1177,21 +1267,29 @@ def cerrar_venta(so_id: str, entregado: bool, facturado: bool) -> dict:
 # ─────────────────────────────────────────────────────────────
 def deshacer_po_y_ap(po_id: str, bill_id: str = "") -> dict:
     """Revierte la Etapa 1: borra el Bill y el PurchaseOrder (con sus líneas/grupo)."""
+    errores: list = []
+
+    def _borrar(modelo: str, rid: str) -> None:
+        r = sales_order._crm_delete(modelo, rid)
+        if isinstance(r, dict) and ("error" in r or (isinstance(r.get("status"), int) and r["status"] >= 400)):
+            errores.append(f"{modelo} {str(rid)[:8]}: {r.get('error') or r.get('message') or r}")
+
     if po_id:
         d = sales_order._crm_get(f"data/PurchaseOrder/{po_id}")
         rec = d.get("record", d)
         grupos = set()
         for li in (rec.get("line_items") or []):
-            sales_order._crm_delete("PurchaseOrderLine", li["id"])
+            _borrar("PurchaseOrderLine", li["id"])
             if li.get("line_group_id"):
                 grupos.add(li["line_group_id"])
         for g in grupos:
-            sales_order._crm_delete("PurchaseOrderLineGroup", g)
+            _borrar("PurchaseOrderLineGroup", g)
     if bill_id:
-        sales_order._crm_delete("Bill", bill_id)
+        _borrar("Bill", bill_id)
     if po_id:
-        sales_order._crm_delete("PurchaseOrder", po_id)
-    return {"ok": True}
+        _borrar("PurchaseOrder", po_id)
+    # Nunca silencioso: si algo no se pudo borrar, se dice (antes siempre respondía ok).
+    return {"ok": not errores, "po_id": po_id, "bill_id": bill_id, **({"errores": errores} if errores else {})}
 
 
 def deshacer_recepcion(po_id: str, estado_anterior: str = "") -> dict:
@@ -1251,12 +1349,13 @@ def deshacer_cierre(so_id: str, estado_anterior: str = "") -> dict:
 # del historial de mensajes de Supabase, que es la fuente de verdad confiable) y solo hace GET
 # de detalle por id — eso sí funciona siempre, confirmado repetidas veces en la sesión.
 def estado_operativo_so(so_id: str, po_ids: list[str] | None = None, bill_ids: list[str] | None = None,
-                        bill_ids_pagadas: set[str] | None = None) -> dict:
+                        bill_ids_pagadas: set[str] | None = None, pagado_por_bill: dict | None = None) -> dict:
     """Arma el rollup de una Sales Order a partir de los PO's/Bills que YA SE SABE que le
     pertenecen (por el historial de la conversación) — no intenta redescubrirlos escaneando 1CRM.
     `bill_ids_pagadas` = subconjunto de bill_ids para los que ya se registró un Payment (el
     llamador lo saca del historial también — amount_due no sirve, ver nota arriba)."""
     bill_ids_pagadas = bill_ids_pagadas or set()
+    pagado_por_bill = pagado_por_bill or {}
     d = sales_order._crm_get(f"data/SalesOrder/{so_id}")
     so = d.get("record", d)
     if not so.get("id"):
@@ -1281,7 +1380,16 @@ def estado_operativo_so(so_id: str, po_ids: list[str] | None = None, bill_ids: l
     # amount_due no sirve para saber si está pagada (verificado: no se actualiza solo — ver
     # deshacer_pago/registrar_pago) — "pagada" se decide por si el historial ya registró un
     # Payment para esa Bill, que el llamador pasa en bill_ids_pagadas.
-    pagadas = sum(1 for b in bills_ligadas if b["id"] in bill_ids_pagadas)
+    # «Pagada» = lo acumulado en pagos vigentes (global, sin los deshechos) cubre el monto de la Bill; con pagos que no
+    # alcanzan es «parcial». (Antes: cualquier pago contaba como pagada, y la clave que se buscaba nunca existía.)
+    def _pagado(b: dict) -> float:
+        return float(pagado_por_bill.get(b["id"], 0) or 0)
+
+    def _monto(b: dict) -> float:
+        return sales_order._num(b.get("amount")) or 0.0
+    pagadas = sum(1 for b in bills_ligadas
+                  if (_monto(b) > 0 and _pagado(b) >= _monto(b) * 0.99) or (b["id"] in bill_ids_pagadas and not pagado_por_bill))
+    parciales = sum(1 for b in bills_ligadas if 0 < _pagado(b) < _monto(b) * 0.99)
 
     return {
         "so_id": so_id, "so_nombre": so.get("name", ""), "so_numero": so.get("so_number"),
@@ -1291,7 +1399,7 @@ def estado_operativo_so(so_id: str, po_ids: list[str] | None = None, bill_ids: l
                      "pos": [{"id": p["id"], "nombre": p.get("name", ""),
                               "url": f"{CRM_BASE}/index.php?module=PurchaseOrders&action=DetailView&record={p['id']}"}
                              for p in pos_ligados]},
-        "pagado": {"total": total_bill, "hecho": pagadas},
+        "pagado": {"total": total_bill, "hecho": pagadas, "parcial": parciales},
         "recibido": {"total": total_po, "hecho": recibidos},
         "facturado": so.get("so_stage") == "Closed - Shipped and Invoiced",
     }

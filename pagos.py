@@ -227,6 +227,7 @@ def registrar_pago(tipo: str, registro_id: str, monto: float, datos_comprobante:
         "registro_id": registro_id,
         "registro_url": f"{CRM_BASE}/index.php?module={modulo_url}&action=DetailView&record={registro_id}",
         "monto": monto,
+        "moneda": mon_cta,
         "aviso": "Pago registrado y ligado — el saldo pendiente de 1CRM no se actualiza solo; "
                  "si necesitas que se vea saldado también en la UI nativa de 1CRM, aplícalo ahí manualmente.",
     }

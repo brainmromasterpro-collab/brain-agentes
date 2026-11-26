@@ -96,7 +96,7 @@ CONTRATOS: dict[str, Contrato] = {c.tipo: c for c in (
              "Orden de compra del cliente → cotejo con cotizaciones → Sales Order, envío, cierre y facturación.",
              "ordenes", _BASE | {"proveedores"}, _T_OPS, ()),
     Contrato("compras", "Purchase Order",
-             "Compra a proveedor: link → PO/AP, pago de esa compra, recepción.", "compras",
+             "Compra a proveedor: link, cotización/proforma o captura → cotejo con Sales Orders → PO/AP, pago de esa compra, recepción, estado operativo.", "compras",
              _BASE | {"proveedores", "pagos_proveedor"}, _T_OPS, ()),
     Contrato("pagos", "Pagos", "Comprobantes de pago → Bill/Invoice.", "pagos",
              _BASE | {"proveedores", "pagos_proveedor"}, _T_OPS, ()),

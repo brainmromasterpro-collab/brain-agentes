@@ -4608,6 +4608,57 @@ def _procesar_captura_compra(stream_id: str, file_url: str, nombre: str = "", mi
     return True
 
 
+def _pos_vigentes() -> list:
+    """POs que este sistema creó ([PO_CREADO] de CUALQUIER stream) y que no se han deshecho ([ACCION_DESHECHA] con su po_id):
+    [{po_id, so_id, proveedor, partes, po_url}]. Base del candado contra duplicados."""
+    out: list = []
+    try:
+        deshechos: set = set()
+        for r in (supabase.table("mensajes").select("content").ilike("content", "%ACCION_DESHECHA%").execute().data or []):
+            c = r.get("content") or ""
+            if not c.startswith("[ACCION_DESHECHA]"):
+                continue
+            try:
+                p = json.loads(c[len("[ACCION_DESHECHA]"):])
+            except Exception:
+                continue
+            if p.get("po_id") and p.get("ok", True):
+                deshechos.add(p["po_id"])
+        for r in (supabase.table("mensajes").select("content").ilike("content", "%PO_CREADO%").execute().data or []):
+            c = r.get("content") or ""
+            if not c.startswith("[PO_CREADO]"):
+                continue
+            try:
+                p = json.loads(c[len("[PO_CREADO]"):])
+            except Exception:
+                continue
+            for res in p.get("resultados", []):
+                if res.get("ok") and res.get("po_id") and res["po_id"] not in deshechos:
+                    out.append({"po_id": res["po_id"], "so_id": res.get("so_id") or "", "proveedor": res.get("proveedor", ""),
+                                "partes": res.get("partes"), "po_url": res.get("po_url", "")})
+    except Exception as e:
+        log.warning(f"_pos_vigentes: {e}")
+    return out
+
+
+def _po_duplicado(draft: dict) -> dict | None:
+    """El PO vigente que duplicaría `draft` (misma venta, mismo proveedor y algún mismo número de parte), o None.
+    Sin SO (gasto general) no se bloquea. Si el PO anterior no guardó sus partes (versiones viejas), basta la misma venta y proveedor."""
+    import sales_order
+    so_id = draft.get("so_id") or ""
+    if not so_id:
+        return None
+    prov = sales_order._norm(draft.get("proveedor_nombre", ""))
+    nuevas = {sales_order._compact(ln.get("mfr_part_no") or ln.get("part_number") or "") for ln in (draft.get("lineas") or [])} - {""}
+    for p in _pos_vigentes():
+        if p["so_id"] != so_id or sales_order._norm(p["proveedor"]) != prov:
+            continue
+        previas = {sales_order._compact(x) for x in (p.get("partes") or [])} - {""}
+        if not previas or not nuevas or (previas & nuevas):
+            return p
+    return None
+
+
 def _crear_po_confirmado(stream_id: str, grupos: list) -> None:
     """Crea el/los Purchase Order(s) + Cuenta(s) por Pagar tras la aprobación del usuario
     (metadata.po_action='crear'). Un `grupo` = un draft de compra_proveedor.crear_po_y_ap
@@ -4625,26 +4676,37 @@ def _crear_po_confirmado(stream_id: str, grupos: list) -> None:
 
     resultados = []
     for draft in (grupos or []):
+        # CANDADO contra duplicados: mismo proveedor + misma venta + algún mismo producto de un PO que ya creé y no deshice
+        # (recargar la página y volver a apretar «Confirmar», o un doble clic, creaba otro PO).
+        _dup = _po_duplicado(draft)
+        if _dup:
+            resultados.append({"ok": False, "duplicado": True, "po_url": _dup.get("po_url"), "proveedor": draft.get("proveedor_nombre", ""),
+                               "error": f"Ya creé un Purchase Order a «{draft.get('proveedor_nombre', '')}» para esta venta con ese producto "
+                                        f"({_dup.get('po_url', '')}). No lo dupliqué; si de verdad quieres otro, deshaz el anterior primero."})
+            _log_stream(stream_id, "PO duplicado evitado (ya existe uno vigente para esa venta y proveedor)", "warn")
+            continue
         _log_stream(stream_id, f"Creando Purchase Order para {draft.get('proveedor_nombre','')}…", "info")
         res = compra_proveedor.crear_po_y_ap(draft)
         resultados.append(res)
         if res.get("ok"):
             _log_stream(stream_id, "Purchase Order + cuenta por pagar creados ✓", "ok")
+            if res.get("lineas_creadas") != res.get("lineas_esperadas"):
+                _log_stream(stream_id, f"⚠ El PO quedó con {res.get('lineas_creadas')} de {res.get('lineas_esperadas')} líneas: revísalo en 1CRM", "warn")
             _cap = _archivo_reciente(stream_id, "[COTEJO_PROVEEDOR]", lambda p: (p.get("captura") or {}).get("archivo_url"))
             if _cap and res.get("po_id"):
                 _guardar_doc_crm(stream_id, "captura_compra", _cap, "PurchaseOrders", res["po_id"],
-                                 referencia=" · ".join(x for x in (res.get("po_numero", "") or res.get("nombre", ""), draft.get("proveedor_nombre", "")) if x))
+                                 referencia=" · ".join(x for x in (res.get("po_nombre", ""), draft.get("proveedor_nombre", "")) if x))
             _joy_evento(
                 stream_id, "po_creada",
                 f"Purchase Order creada"
                 + (f" para {draft.get('proveedor_nombre','')}" if draft.get("proveedor_nombre") else "")
-                + (f" por ${res.get('grand_total',''):,}" if res.get("grand_total") else ""),
+                + (f" por ${res['total']:,.2f} {res.get('moneda', '')}".rstrip() if res.get("total") else ""),
                 entidad=draft.get("proveedor_nombre",""),
                 entidad_id=draft.get("proveedor_id",""),
-                monto=res.get("grand_total"),
-                moneda=draft.get("currency","USD"),
-                referencia=res.get("po_numero","") or res.get("nombre",""),
-                contexto={"po_id": res.get("po_id"), "bill_id": res.get("bill_id"), "so_id": draft.get("so_id","")},
+                monto=res.get("total"),
+                moneda=res.get("moneda") or "",
+                referencia=res.get("po_nombre", ""),
+                contexto={"po_id": res.get("po_id"), "bill_id": res.get("bill_id"), "so_id": draft.get("so_id", "")},
             )
         else:
             _log_stream(stream_id, f"No se pudo crear: {res.get('error','')}", "error")
@@ -4786,8 +4848,9 @@ def _confirmar_pago(stream_id: str, tipo: str, registro_id: str, monto: float, d
     if res.get("ok"):
         _joy_evento(
             stream_id, "pago_registrado",
-            f"Pago de ${monto:,.2f} registrado ({tipo}) — {datos_comprobante.get('referencia','') or res.get('payment_id','')}",
+            f"Pago de ${monto:,.2f} {res.get('moneda') or datos_comprobante.get('moneda') or ''} registrado ({tipo}) — {datos_comprobante.get('referencia','') or res.get('payment_id','')}".replace("  ", " "),
             monto=monto,
+            moneda=res.get("moneda") or (datos_comprobante or {}).get("moneda") or "",
             referencia=res.get("payment_id",""),
             contexto={
                 "tipo": tipo,
@@ -5012,6 +5075,24 @@ def _cotejo_recepcion(stream_id: str, doc: dict | None, guia: str) -> None:
     _log_stream(stream_id, f"{len(candidatos)} recepción(es) pendiente(s) para cotejar", "ok")
 
 
+def _anotar_tracking(stream_id: str, po_id: str, tracking: str) -> bool:
+    """Anota la guía en el PO de 1CRM. Si falla lo dice en el chat (antes se tragaba el error y avisaba «registrado»)."""
+    try:
+        import compra_proveedor
+        r = compra_proveedor.registrar_tracking(po_id, tracking)
+        ok = bool(r.get("ok"))
+        err = r.get("error", "")
+    except Exception as e:
+        ok, err = False, str(e)
+    if not ok:
+        log.warning(f"No se pudo anotar la guía {tracking} en el PO {po_id}: {err}")
+        supabase.table("mensajes").insert({
+            "stream_id": stream_id, "role": "assistant", "procesado": True, "metadata": {},
+            "content": f"⚠️ No pude anotar la guía {tracking} en el PO de 1CRM ({err or 'error desconocido'}). El seguimiento queda aquí en el chat.",
+        }).execute()
+    return ok
+
+
 def _activar_receiving(stream_id: str, po_id: str, candidato: dict, doc: dict | None, tracking: str = "") -> None:
     """El usuario ligó el order confirmation / packing list a un PO -> nace el receiving en estatus
     'esperando' (o 'en_transito' si además vino un tracking). Guarda el packing list como lista de
@@ -5033,11 +5114,7 @@ def _activar_receiving(stream_id: str, po_id: str, candidato: dict, doc: dict | 
         "tipo_doc": d.get("tipo", ""),
     }
     if tracking:
-        try:
-            import compra_proveedor
-            compra_proveedor.registrar_tracking(po_id, tracking)
-        except Exception:
-            pass
+        _anotar_tracking(stream_id, po_id, tracking)
     supabase.table("mensajes").insert({
         "stream_id": stream_id, "role": "assistant",
         "content": "[RECEIVING_ESTADO]" + json.dumps(estado, ensure_ascii=False),
@@ -5069,11 +5146,7 @@ def _marcar_en_transito(stream_id: str, po_id: str, tracking: str, file_url: str
                 "so_nombre": (p or {}).get("so_nombre", ""), "so_cliente": (p or {}).get("so_cliente", ""),
                 "po_url": (p or {}).get("url", ""), "so_url": (p or {}).get("so_url", ""),
                 "packing_list": None, "lineas_po": (p or {}).get("lineas", [])}
-    try:
-        import compra_proveedor
-        compra_proveedor.registrar_tracking(po_id, tracking)
-    except Exception:
-        pass
+    _anotar_tracking(stream_id, po_id, tracking)
     estado = {**base, "estatus": "en_transito", "tracking": tracking}
     supabase.table("mensajes").insert({
         "stream_id": stream_id, "role": "assistant",
@@ -5120,10 +5193,7 @@ def _iniciar_recepcion(stream_id: str, po_id: str, guia: str = "") -> None:
         linea["cantidad_sugerida"] = sug
         linea["recibido"] = sug > 0  # precheck si se espera recibir algo
 
-    _foto = _archivo_reciente(stream_id, "[RECEIVING_COTEJO]", lambda p: (p.get("doc") or {}).get("archivo_url"))
-    if _foto:
-        _guardar_doc_crm(stream_id, "evidencia_recepcion", _foto, "PurchaseOrders", po_id,
-                         referencia=" · ".join(x for x in (po_rec.get("name", ""), f"Guía {guia}" if guia else "") if x))
+    # (La evidencia —foto del paquete— se guarda en Documentos al CONFIRMAR el checklist, no al armarlo: si cancelas, no queda nada.)
     payload = {"po_id": po_id, "guia": guia, "lineas": esperadas, "estado_anterior": estado_anterior}
     supabase.table("mensajes").insert({
         "stream_id": stream_id, "role": "assistant",
@@ -5161,6 +5231,29 @@ def _confirmar_recepcion_checklist(stream_id: str, po_id: str, cantidades: dict,
     estatus = res.get("estatus_receiving", "")
     _log_stream(stream_id, f"Recepción confirmada — {estatus}" if res.get("ok") else "No se pudo confirmar",
                 "ok" if res.get("ok") else "error")
+    avisos: list = []
+    if not res.get("ok"):
+        avisos.append(f"⚠️ No registré la recepción: {res.get('error', 'error desconocido')}")
+    else:
+        # El stock se suma por número de parte del catálogo: lo que no se encontró se dice, no se pierde en silencio.
+        faltan = [a.get("part_number") for a in (res.get("ajustes_stock") or []) if not a.get("ok")]
+        if faltan:
+            avisos.append("⚠️ Recepción registrada, pero NO sumé al inventario estos productos (no están en el catálogo con ese "
+                          f"número de parte): {', '.join(str(x) for x in faltan)}.")
+        # Evidencia de recepción (foto del paquete) → Documentos del PO, ahora que el usuario confirmó.
+        try:
+            _foto = _archivo_reciente(stream_id, "[RECEIVING_COTEJO]", lambda p: (p.get("doc") or {}).get("archivo_url"))
+            if _foto:
+                _guia = _archivo_reciente(stream_id, "[RECEIVING_COTEJO]", lambda p: p.get("guia")) or ""
+                _po_n = compra_proveedor.sales_order._crm_get(f"data/PurchaseOrder/{po_id}").get("record", {}).get("name", "")
+                _guardar_doc_crm(stream_id, "evidencia_recepcion", _foto, "PurchaseOrders", po_id,
+                                 referencia=" · ".join(x for x in (_po_n, f"Guía {_guia}" if _guia else "") if x))
+        except Exception as e:
+            log.warning(f"No se pudo guardar la evidencia de recepción: {e}")
+    for _txt in avisos:
+        supabase.table("mensajes").insert({
+            "stream_id": stream_id, "role": "assistant", "content": _txt, "procesado": True, "metadata": {},
+        }).execute()
 
 
 def _deshacer_receiving(stream_id: str, po_id: str, cantidades: dict, estado_anterior: str) -> None:
@@ -5185,11 +5278,24 @@ def _deshacer_po(stream_id: str, po_id: str, bill_id: str) -> None:
         import compra_proveedor
     except Exception:
         return
+    # No se deshace un PO con pagos o recepciones registradas: se borraría la Bill con su Payment colgando / se perdería el
+    # rastro del stock sumado. Primero hay que deshacer esos movimientos.
+    _pagado = _pagado_previo_map().get(bill_id, 0) if bill_id else 0
+    _recibido = sum((_recibido_previo_po(stream_id, po_id) or {}).values()) if po_id else 0
+    if _pagado > 0 or _recibido > 0:
+        _motivo = (f"la cuenta por pagar tiene pagos registrados (${_pagado:,.2f}): deshaz el pago primero" if _pagado > 0
+                   else "el PO ya tiene mercancía recibida: deshaz la recepción primero")
+        supabase.table("mensajes").insert({
+            "stream_id": stream_id, "role": "assistant", "procesado": True, "metadata": {},
+            "content": f"⚠️ No deshice el Purchase Order: {_motivo}.",
+        }).execute()
+        _log_stream(stream_id, f"Deshacer PO bloqueado: {_motivo}", "warn")
+        return
     _log_stream(stream_id, "Deshaciendo Purchase Order + cuenta por pagar…", "info")
     res = compra_proveedor.deshacer_po_y_ap(po_id, bill_id)
     supabase.table("mensajes").insert({
         "stream_id": stream_id, "role": "assistant",
-        "content": "[ACCION_DESHECHA]" + json.dumps({**res, "que": "Purchase Order y cuenta por pagar"}, ensure_ascii=False),
+        "content": "[ACCION_DESHECHA]" + json.dumps({**res, "que": "Purchase Order y cuenta por pagar", "po_id": po_id, "bill_id": bill_id}, ensure_ascii=False),
         "procesado": True, "metadata": {"accion_deshecha": True},
     }).execute()
     _log_stream(stream_id, "Deshecho ✓" if res.get("ok") else "No se pudo deshacer", "ok" if res.get("ok") else "error")
@@ -5644,7 +5750,7 @@ def _procesar_estado_operativo(stream_id: str) -> None:
     try:
         rows = (supabase.table("mensajes").select("content")
                 .eq("stream_id", stream_id)
-                .or_("content.ilike.%PO_CREADO%,content.ilike.%PAGO_REGISTRADO%")
+                .ilike("content", "%PO_CREADO%")
                 .execute())
         for r in (rows.data or []):
             content = r.get("content") or ""
@@ -5661,15 +5767,6 @@ def _procesar_estado_operativo(stream_id: str) -> None:
                         entry["po_ids"].add(res["po_id"])
                     if res.get("bill_id"):
                         entry["bill_ids"].add(res["bill_id"])
-            elif content.startswith("[PAGO_REGISTRADO]"):
-                try:
-                    res = json.loads(content[len("[PAGO_REGISTRADO]"):])
-                except Exception:
-                    continue
-                if res.get("ok") and res.get("bill_id"):
-                    for entry in por_so.values():
-                        if res["bill_id"] in entry["bill_ids"]:
-                            entry["bill_ids_pagadas"].add(res["bill_id"])
     except Exception as e:
         log.warning(f"No se pudo leer historial para estado operativo: {e}")
 
@@ -5682,9 +5779,12 @@ def _procesar_estado_operativo(stream_id: str) -> None:
         return
 
     _log_stream(stream_id, f"Armando estado operativo de {len(por_so)} venta(s)…", "info")
+    # Lo pagado de cada Bill sale del historial GLOBAL de pagos vigentes (cualquier stream, sin los deshechos).
+    _pagado = _pagado_previo_map()
     ventas = [
         compra_proveedor.estado_operativo_so(
-            sid, po_ids=list(v["po_ids"]), bill_ids=list(v["bill_ids"]), bill_ids_pagadas=v["bill_ids_pagadas"])
+            sid, po_ids=list(v["po_ids"]), bill_ids=list(v["bill_ids"]),
+            pagado_por_bill={b: _pagado.get(b, 0) for b in v["bill_ids"]})
         for sid, v in por_so.items()
     ]
     supabase.table("mensajes").insert({
