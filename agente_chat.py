@@ -5561,7 +5561,12 @@ def _alegra_crear(stream_id: str, draft: dict, timbrar: bool) -> None:
     _log_stream(stream_id, "Creando la factura en Alegra…", "info")
     res = alegra.crear_factura(draft or {}, timbrar=timbrar)
     res["so_id"] = (draft or {}).get("so_id")
-    if res.get("ok"):
+    if res.get("ok") and res.get("prueba"):
+        # MODO PRUEBA: solo el borrador marcado «[PRUEBA]» en Alegra. Nada en 1CRM (ni Invoice espejo: sería una cuenta por cobrar
+        # falsa que vería el conciliador), nada que vigilar, SO sin tocar.
+        res["crm_invoice"] = {"ok": False, "omitido": "modo prueba"}
+        _log_stream(stream_id, "MODO PRUEBA: borrador creado en Alegra; no se creó la Invoice en 1CRM", "info")
+    elif res.get("ok"):
         # Espejo en 1CRM: Invoice ligada a la SO con la referencia de Alegra (cuenta por cobrar que ve Pagos).
         esp = alegra.crear_espejo_1crm(draft or {}, res)
         res["crm_invoice"] = esp

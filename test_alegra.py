@@ -1,7 +1,9 @@
 """Conexión con Alegra: borrador, creación, deshacer, candado de duplicados, moneda y sincronizador de cobros/estatus.
 Alegra, 1CRM y Supabase simulados (nunca se toca nada real)."""
 import json
+import os
 
+os.environ["ALEGRA_MODO"] = "produccion"   # las pruebas de producción; las de modo prueba lo cambian explícitamente
 import agente_chat as ac
 ac.eventos.configurar(None)
 import alegra
@@ -133,7 +135,17 @@ def _req(method, path, body=None, params=None, timeout=40):
     if path == "invoices" and method == "POST":
         ALG["posts_invoices"] += 1
         ALG["n"] += 1
-        inv = {"id": 300 + ALG["n"], "status": body["status"], "total": 232.0, "totalPaid": 0, "client": {"name": "Cliente SA"},
+        items, sub, imp = [], 0.0, 0.0
+        for it in body["items"]:
+            base = it["price"] * it["quantity"] * (1 - (it.get("discount") or 0) / 100)
+            pct = [float(1 and 16)] if it.get("tax") else []
+            items.append({"id": it["id"], "name": it["name"], "price": it["price"], "quantity": it["quantity"],
+                          "tax": [{"id": "2", "percentage": "16.00", "amount": base * 0.16}] if it.get("tax") else []})
+            sub += base
+            imp += base * 0.16 if it.get("tax") else 0
+        inv = {"id": 300 + ALG["n"], "status": body["status"], "subtotal": round(sub, 2), "total": round(sub + imp, 2), "totalPaid": 0,
+               "client": {"id": body["client"]["id"], "name": "Cliente SA"}, "items": items, "cfdiUse": body.get("cfdiUse"),
+               "paymentType": body.get("paymentType"), "paymentMethod": body.get("paymentMethod"), "observations": body.get("observations"),
                "numberTemplate": {"fullNumber": f"FAC-{ALG['n']}"}, "body": body, "stamp": None}
         ALG["invoices"][str(inv["id"])] = inv
         return 201, inv
@@ -156,32 +168,24 @@ alegra.configurado = lambda: True
 def reset(multi=False):
     MENSAJES.clear(); EVENTOS.clear(); REG.clear()
     ALG.update(multi=multi, electronica=False, puede_timbrar=True, wizard="completed", invoices={}, contactos=[], items=[], n=0, posts_invoices=0, gets_invoice=0)
-    alegra._multi_cache.update(v=None, t=0.0)
     alegra_sync._terminadas.clear()
     ledger(True)
 
 
-# ── 1) Moneda ────────────────────────────────────────────────────────────────────────────────────
+# ── 1) Moneda: las facturas son SOLO en pesos ────────────────────────────────────────────────────
 reset()
-assert alegra.cuenta_multimoneda() is False
 nueva_so("SO1", "MXN")
 b = alegra.borrador_desde_so("SO1")
 assert b["puede_crear"] is True and b["bloqueos"] == [] and b["moneda"] == "MXN" and b["total"] == 232.0, b
 nueva_so("SO2", "USD")
 b = alegra.borrador_desde_so("SO2")
-assert b["puede_crear"] is False and b["timbrable"] is False and "solo factura en MXN" in b["bloqueos"][0], b["bloqueos"]
-r = alegra.crear_factura({**b, "tipo_cambio": 20})
-assert r["ok"] is False and "solo factura en MXN" in r["error"] and ALG["posts_invoices"] == 0, "el servidor también lo bloquea: no se creó nada"
-reset(multi=True)
-nueva_so("SO2", "USD")
-b = alegra.borrador_desde_so("SO2")
-assert b["puede_crear"] is True and b["requiere_tipo_cambio"] is True and any("tipo de cambio" in a for a in b["avisos"]), b
+assert b["puede_crear"] is False and b["timbrable"] is False and "solo en pesos (MXN)" in b["bloqueos"][0], b["bloqueos"]
+assert "multimoneda" not in b["bloqueos"][0].lower(), "ya no se habla de multimoneda"
 r = alegra.crear_factura(b)
-assert r["ok"] is False and "tipo de cambio" in r["error"] and ALG["posts_invoices"] == 0
-r = alegra.crear_factura({**b, "tipo_cambio": 20.5})
-assert r["ok"] and list(ALG["invoices"].values())[0]["body"]["currency"] == {"code": "USD", "exchangeRate": 20.5}, ALG["invoices"]
-reset()
-nueva_so("SO1", "MXN")
+assert r["ok"] is False and "solo en pesos" in r["error"] and ALG["posts_invoices"] == 0, "el servidor también lo bloquea: no se creó nada"
+nueva_so("SO3", "EUR")
+assert alegra.borrador_desde_so("SO3")["puede_crear"] is False
+reset(); nueva_so("SO1", "MXN")
 r = alegra.crear_factura(alegra.borrador_desde_so("SO1"))
 body = list(ALG["invoices"].values())[0]["body"]
 assert r["ok"] and "currency" not in body and body["status"] == "draft" and body["items"][0]["tax"] == [{"id": "2"}], body
@@ -349,4 +353,65 @@ ac._alegra_deshacer("S1", aid, crm)
 n = ALG["gets_invoice"]
 r = alegra_sync.sincronizar()
 assert r["revisadas"] == 0 and ALG["gets_invoice"] == n
+# ── 5) VERIFICADOR: se relee la factura tal como la guardó Alegra y se compara ───────────────────
+reset(); nueva_so("SO1")
+d1 = alegra.borrador_desde_so("SO1")
+r = alegra.crear_factura(d1)
+assert r["verificacion"] == {"ok": True, "diferencias": [], "total_alegra": 232.0}, r["verificacion"]
+aid = r["invoice_id"]
+inv = ALG["invoices"][aid]
+cli = inv["client"]["id"]
+for cambio, texto in ((lambda: inv["items"][0].update(price=101.0), "precio"), (lambda: inv["items"][0].update(quantity=3), "cantidad"),
+                      (lambda: inv["items"][0].update(tax=[]), "impuestos"), (lambda: inv.update(total=300.0), "total"),
+                      (lambda: inv.update(cfdiUse="G01"), "cfdiUse")):
+    reset(); nueva_so("SO1")
+    d1 = alegra.borrador_desde_so("SO1"); r = alegra.crear_factura(d1); aid = r["invoice_id"]
+    inv = ALG["invoices"][aid]
+    cambio()
+    v = alegra.verificar_factura(aid, d1)
+    assert v["ok"] is False and any(texto in x for x in v["diferencias"]), (texto, v)
+v = alegra.verificar_factura(aid, d1, cliente_id="OTRO")
+assert any("cliente" in x for x in v["diferencias"])
+v = alegra.verificar_factura("9999", d1)
+assert v["ok"] is False and "no pude releer" in v["diferencias"][0]
+# varias líneas y descuento
+reset(); nueva_so("SO1")
+REG[("SalesOrder", "SO1")]["line_items"] = [{"name": "A", "mfr_part_no": "A-1", "quantity": 2, "unit_price": 100, "line_tax_perc": "16"},
+                                              {"name": "B", "mfr_part_no": "B-1", "quantity": 1, "unit_price": 50, "line_tax_perc": "16", "line_discount_perc": "10"}]
+d2 = alegra.borrador_desde_so("SO1")
+r = alegra.crear_factura(d2)
+assert r["verificacion"]["ok"] is True and r["verificacion"]["total_alegra"] == round((200 + 45) * 1.16, 2), r["verificacion"]
+
+# ── 6) MODO PRUEBA (por defecto): solo borrador «[PRUEBA]», nada en 1CRM, nada que vigilar ─────────
+os.environ["ALEGRA_MODO"] = "prueba"
+assert alegra.modo() == "prueba"
+del os.environ["ALEGRA_MODO"]
+assert alegra.modo() == "prueba", "sin configurar, el modo es PRUEBA"
+reset(); nueva_so("SO1")
+b = alegra.borrador_desde_so("SO1")
+assert b["modo"] == "prueba" and b["timbrable"] is False, "en prueba no se puede timbrar aunque no haya avisos"
+r = alegra.crear_factura(b, timbrar=True)           # aunque se pida timbrar
+body = list(ALG["invoices"].values())[0]["body"]
+assert r["ok"] and r["prueba"] is True and r["timbrada"] is False and body["status"] == "draft" and "stamp" not in body, body
+assert body["observations"].startswith("[PRUEBA] ") and "MODO PRUEBA" in r["aviso"] and r["verificacion"]["ok"], (body, r)
+# desde el chat: sin Invoice espejo, sin evento, sin vigilar, sin tocar la SO
+reset(); nueva_so("SO1")
+ac._alegra_crear("S1", alegra.borrador_desde_so("SO1"), True)
+crea = [json.loads(m["content"][len("[ALEGRA_CREADA]"):]) for m in MENSAJES if m["content"].startswith("[ALEGRA_CREADA]")][0]
+assert crea["ok"] and crea["prueba"] and crea["crm_invoice"] == {"ok": False, "omitido": "modo prueba"}, crea
+assert not [k for k in REG if k[0] == "Invoice"], "NO se creó la Invoice espejo en 1CRM (sería una cuenta por cobrar falsa)"
+assert not [e for e in EVENTOS if e["tipo"] == "alegra_factura_creada"] and alegra_sync.facturas_vigiladas() == {}, "no se vigila"
+assert alegra_sync.sincronizar()["revisadas"] == 0
+n = ALG["posts_invoices"]
+ac._alegra_crear("S1", alegra.borrador_desde_so("SO1"), False)     # otro borrador de prueba no se bloquea por el anterior
+assert ALG["posts_invoices"] == n + 1
+# deshacer el borrador de prueba (no hay espejo)
+ac._alegra_deshacer("S1", crea["invoice_id"], "")
+d = json.loads(MENSAJES[-1]["content"][len("[ACCION_DESHECHA]"):])
+assert d["ok"] and crea["invoice_id"] not in ALG["invoices"], d
+# producción: ya sí puede timbrar (sin avisos fiscales) y crea todo
+os.environ["ALEGRA_MODO"] = "produccion"
+reset(); nueva_so("SO1")
+assert alegra.borrador_desde_so("SO1")["timbrable"] is True
+
 print("OK test_alegra")

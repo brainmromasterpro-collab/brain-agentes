@@ -21,7 +21,6 @@ import json
 import logging
 import os
 import re
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -65,6 +64,13 @@ def configurado() -> bool:
     return bool(os.environ.get("ALEGRA_EMAIL") and os.environ.get("ALEGRA_TOKEN"))
 
 
+def modo() -> str:
+    """'prueba' (POR DEFECTO) o 'produccion' (ALEGRA_MODO=produccion). La empresa de Alegra es la REAL (no un RFC de pruebas del
+    SAT): un CFDI timbrado es fiscal y solo se corrige cancelándolo ante el SAT. En modo prueba el sistema solo crea BORRADORES
+    marcados «[PRUEBA]» en Alegra: no timbra, no crea la Invoice espejo en 1CRM, no marca la SO como facturada y no vigila cobros."""
+    return "produccion" if os.environ.get("ALEGRA_MODO", "prueba").strip().lower() == "produccion" else "prueba"
+
+
 def _auth() -> str:
     cred = f"{os.environ.get('ALEGRA_EMAIL', '')}:{os.environ.get('ALEGRA_TOKEN', '')}"
     return "Basic " + base64.b64encode(cred.encode()).decode()
@@ -99,21 +105,6 @@ def _msg(data: object) -> str:
     if isinstance(data, dict):
         return str(data.get("message") or data.get("error") or data)[:400]
     return str(data)[:400]
-
-
-_multi_cache: dict = {"v": None, "t": 0.0}
-
-
-def cuenta_multimoneda() -> bool:
-    """¿La cuenta de Alegra factura en otras monedas además de MXN? (`company.multicurrency`; caché de 5 min). Si no se puede
-    saber, False: ante la duda NO se factura en otra moneda (se facturaría como pesos)."""
-    if _multi_cache["v"] is not None and time.time() - _multi_cache["t"] < 300:
-        return bool(_multi_cache["v"])
-    st, emp = _req("GET", "company")
-    v = bool(isinstance(emp, dict) and emp.get("multicurrency")) if st == 200 else False
-    if st == 200:
-        _multi_cache["v"], _multi_cache["t"] = v, time.time()
-    return v
 
 
 # ─────────────────────────────────────────────────────────────
@@ -253,7 +244,7 @@ def _codigo_moneda(currency_id: str) -> str:
                 return cod
     except Exception:
         pass
-    return "MXN"
+    return ""     # moneda que no se pudo determinar: NO se asume MXN (se bloquea la factura)
 
 
 def _dias_credito(terminos: str) -> int:
@@ -337,18 +328,13 @@ def borrador_desde_so(so_id: str) -> dict:
     iva = round(sum(l["cantidad"] * l["precio"] * (1 - l["descuento_pct"] / 100) * l["iva_pct"] / 100 for l in lineas), 2)
 
     moneda = _codigo_moneda(so.get("currency_id") or "")
-    # MONEDA: la cuenta de Alegra solo factura en MXN salvo que tenga multimoneda. Si la SO está en USD/EUR y no se manda la
-    # moneda, Alegra la facturaría como pesos con el MISMO importe (subfacturación ~20×): se BLOQUEA en vez de avisar.
+    # MONEDA: las facturas se emiten SOLO en pesos (MXN). Una venta en otra moneda NO se factura (saldría en pesos con el MISMO
+    # importe, ~20× menos): se bloquea con un mensaje claro hasta que la venta esté en MXN o se facture aparte.
     bloqueos: list[str] = []
-    multimoneda = cuenta_multimoneda() if configurado() else False
-    requiere_tc = False
     if moneda != "MXN":
-        if not multimoneda:
-            bloqueos.append(f"La Sales Order está en {moneda} y la cuenta de Alegra solo factura en MXN (no tiene multimoneda): "
-                            f"se facturaría como pesos con el mismo importe. Activa multimoneda en Alegra o factura esta venta fuera del sistema.")
-        else:
-            requiere_tc = True
-            avisos.append(f"La Sales Order está en {moneda}: captura el tipo de cambio (MXN por 1 {moneda}) para facturarla.")
+        bloqueos.append(f"La Sales Order está en {moneda or 'una moneda que no pude determinar'} y las facturas se emiten solo en pesos (MXN): "
+                        f"no se puede facturar así porque saldría en pesos con el mismo importe. Pásala a MXN en 1CRM (con su importe en "
+                        f"pesos) o factúrala fuera del sistema.")
     dias = _dias_credito(so.get("terms") or "")
     hoy = datetime.date.today()
     # Datos con los que SE LE FACTURA a este cliente (de su ficha); si no hay, se deduce de las condiciones.
@@ -384,17 +370,17 @@ def borrador_desde_so(so_id: str) -> dict:
         "paymentType": pay_type, "paymentMethod": pay_method, "cfdiUse": cfdi_use,
         "facturacion_de_ficha": bool(fact),
         "lineas": lineas, "subtotal": sub, "iva": iva, "total": round(sub + iva, 2),
-        "avisos": avisos, "timbrable": bool(not avisos and not bloqueos and cuenta.get("timbrado_listo")),
+        "avisos": avisos, "modo": modo(),
+        "timbrable": bool(not avisos and not bloqueos and cuenta.get("timbrado_listo") and modo() == "produccion"),
         "cuenta_alegra": cuenta,
-        "multimoneda": multimoneda, "bloqueos": bloqueos, "puede_crear": not bloqueos,
-        "requiere_tipo_cambio": requiere_tc, "tipo_cambio": None,
+        "bloqueos": bloqueos, "puede_crear": not bloqueos,
     }
     borrador["cliente"]["razon_social"] = (acc.get("razon_social") or "").strip()
     # Validación fiscal contra reglas/catálogos del SAT: SIEMPRE al armar la factura.
     val = validador_sat.validar_draft(borrador)
     borrador["validacion"] = val
     borrador["avisos"] = avisos + val["errores"] + val["avisos"]
-    borrador["timbrable"] = bool(not borrador["avisos"] and not bloqueos and cuenta.get("timbrado_listo"))
+    borrador["timbrable"] = bool(not borrador["avisos"] and not bloqueos and cuenta.get("timbrado_listo") and modo() == "produccion")
     return borrador
 
 
@@ -407,21 +393,20 @@ def crear_factura(draft: dict, timbrar: bool = False) -> dict:
     timbra con CFDI 4.0; si el timbrado falla, queda en borrador y se devuelve el error."""
     if not configurado():
         return {"ok": False, "error": "Alegra no está configurado (ALEGRA_EMAIL / ALEGRA_TOKEN)."}
+    en_prueba = modo() != "produccion"
+    timbrar_pedido = timbrar
+    if en_prueba:
+        timbrar = False          # en modo prueba NUNCA se timbra (el CFDI sería real)
     # Validación fiscal (SAT) también al crear: el borrador pudo editarse o envejecer desde que se mostró.
     val = validador_sat.validar_draft(draft)
     if timbrar and val["errores"]:
         return {"ok": False, "validacion": val,
                 "error": "No se timbró: " + " ".join(val["errores"]) + " Corrige los datos fiscales del cliente en 1CRM o crea la factura como borrador."}
-    # Moneda (también en el servidor: el borrador pudo venir de otra versión o editarse): sin multimoneda no se factura en USD/EUR.
-    moneda = (draft.get("moneda") or "MXN").upper()
-    tipo_cambio = None
+    # Moneda (también en el servidor: el borrador pudo venir de otra versión o editarse): solo se factura en MXN.
+    moneda = (draft.get("moneda") or "").upper()
     if moneda != "MXN":
-        if not cuenta_multimoneda():
-            return {"ok": False, "error": f"La venta está en {moneda} y la cuenta de Alegra solo factura en MXN (sin multimoneda): no se creó la "
-                                         f"factura porque saldría en pesos con el mismo importe. Activa multimoneda en Alegra."}
-        tipo_cambio = sales_order._num(draft.get("tipo_cambio"))
-        if not tipo_cambio or tipo_cambio <= 0:
-            return {"ok": False, "error": f"Falta el tipo de cambio (MXN por 1 {moneda}) para facturar en {moneda}."}
+        return {"ok": False, "error": f"La venta está en {moneda or 'una moneda que no pude determinar'} y las facturas se emiten solo en pesos (MXN): no se creó la factura "
+                                     f"porque saldría en pesos con el mismo importe."}
     cli = draft.get("cliente") or {}
     cliente_id = cli.get("alegra_id") or ""
     cliente_nuevo = False
@@ -452,7 +437,7 @@ def crear_factura(draft: dict, timbrar: bool = False) -> dict:
             row["discount"] = float(ln["descuento_pct"])
         items.append(row)
 
-    notas = f"Sales Order {draft.get('so_numero') or ''}".strip()
+    notas = ("[PRUEBA] " if en_prueba else "") + f"Sales Order {draft.get('so_numero') or ''}".strip()
     if draft.get("po_cliente"):
         notas += f" · PO cliente {draft['po_cliente']}"
     body = {
@@ -465,8 +450,6 @@ def crear_factura(draft: dict, timbrar: bool = False) -> dict:
     }
     if cli.get("regimeClient"):
         body["regimeClient"] = cli["regimeClient"]
-    if tipo_cambio:
-        body["currency"] = {"code": moneda, "exchangeRate": tipo_cambio}
     if timbrar:
         body["status"] = "open"
         body["stamp"] = {"generateStamp": True, "version": "4.0"}
@@ -476,11 +459,55 @@ def crear_factura(draft: dict, timbrar: bool = False) -> dict:
     inv = data.get("invoice") if isinstance(data, dict) and isinstance(data.get("invoice"), dict) else data
     if st in (200, 201) and isinstance(inv, dict) and inv.get("id"):
         return {"ok": True, **_resumen_factura(inv), "timbrada": bool(timbrar),
-                "cliente_nuevo": cliente_nuevo, "so_id": draft.get("so_id"), "validacion": val}
+                "cliente_nuevo": cliente_nuevo, "so_id": draft.get("so_id"), "validacion": val, "prueba": en_prueba,
+                **({"aviso": "MODO PRUEBA: se creó solo como borrador marcado «[PRUEBA]»; no se timbró ni se creó nada en 1CRM."}
+                   if en_prueba else {}),
+                "verificacion": verificar_factura(str(inv.get("id")), draft, cliente_id)}
     if isinstance(inv, dict) and inv.get("id"):  # timbrado falló: la factura quedó en borrador
         return {"ok": True, **_resumen_factura(inv), "timbrada": False, "cliente_nuevo": cliente_nuevo,
                 "so_id": draft.get("so_id"), "aviso": f"No se pudo timbrar, quedó en borrador: {_msg(data.get('error') if isinstance(data, dict) else data)}"}
     return {"ok": False, "error": _msg(data), "status": st}
+
+
+def verificar_factura(invoice_id: str, draft: dict, cliente_id: str = "") -> dict:
+    """Relee la factura tal como la guardó Alegra y la compara con lo que se pretendía crear (cliente, líneas, cantidades, precios,
+    IVA, subtotal, total, uso de CFDI y forma de pago). {'ok', 'diferencias': [...], 'total_alegra'}. Es la prueba de que la
+    integración mandó lo correcto: se corre con cada factura, en prueba y en producción."""
+    st, inv = _req("GET", f"invoices/{invoice_id}")
+    if st != 200 or not isinstance(inv, dict):
+        return {"ok": False, "diferencias": [f"no pude releer la factura en Alegra: {_msg(inv)}"]}
+    dif: list[str] = []
+
+    def cerca(a, b, tol=0.02) -> bool:
+        try:
+            return abs(float(a) - float(b)) <= tol
+        except (TypeError, ValueError):
+            return False
+
+    if cliente_id and str((inv.get("client") or {}).get("id")) != str(cliente_id):
+        dif.append("el cliente de la factura no es el esperado")
+    lineas = draft.get("lineas") or []
+    got = inv.get("items") or []
+    if len(got) != len(lineas):
+        dif.append(f"hay {len(got)} línea(s) en Alegra y se esperaban {len(lineas)}")
+    else:
+        for n, (ln, it) in enumerate(zip(lineas, got), 1):
+            if not cerca(it.get("quantity"), ln.get("cantidad"), 0.0001):
+                dif.append(f"línea {n}: cantidad {it.get('quantity')} ≠ {ln.get('cantidad')}")
+            if not cerca(it.get("price"), ln.get("precio")):
+                dif.append(f"línea {n}: precio {it.get('price')} ≠ {ln.get('precio')}")
+            pcts = sorted(float(t.get("percentage") or 0) for t in (it.get("tax") or []) if isinstance(t, dict))
+            esperado = [float(ln.get("iva_pct") or 0)] if ln.get("iva_pct") else []
+            if pcts != esperado:
+                dif.append(f"línea {n}: impuestos {pcts or 'ninguno'} ≠ {esperado or 'ninguno'}")
+    if draft.get("subtotal") is not None and not cerca(inv.get("subtotal"), draft.get("subtotal")):
+        dif.append(f"subtotal {inv.get('subtotal')} ≠ {draft.get('subtotal')}")
+    if draft.get("total") is not None and not cerca(inv.get("total"), draft.get("total")):
+        dif.append(f"total {inv.get('total')} ≠ {draft.get('total')}")
+    for campo_a, campo_d in (("cfdiUse", "cfdiUse"), ("paymentType", "paymentType"), ("paymentMethod", "paymentMethod")):
+        if draft.get(campo_d) and inv.get(campo_a) and str(inv.get(campo_a)) != str(draft.get(campo_d)):
+            dif.append(f"{campo_a} {inv.get(campo_a)} ≠ {draft.get(campo_d)}")
+    return {"ok": not dif, "diferencias": dif, "total_alegra": inv.get("total")}
 
 
 def _resumen_factura(inv: dict) -> dict:

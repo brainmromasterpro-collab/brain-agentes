@@ -75,7 +75,7 @@ def facturas_vigiladas() -> dict:
     (mensajes [ALEGRA_CREADA] + eventos alegra_factura_creada)."""
     out = {}
     for p in _mensajes("[ALEGRA_CREADA]"):
-        if p.get("ok") and p.get("invoice_id"):
+        if p.get("ok") and p.get("invoice_id") and not p.get("prueba"):      # los borradores de PRUEBA no se vigilan
             out[str(p["invoice_id"])] = {
                 "stream_id": p["_stream_id"], "so_id": p.get("so_id"),
                 "crm_invoice_id": (p.get("crm_invoice") or {}).get("id", ""),
