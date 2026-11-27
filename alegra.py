@@ -125,8 +125,14 @@ def estado_cuenta() -> dict:
     if st != 200 or not isinstance(emp, dict):
         return {"ok": False, "error": _msg(emp)}
     st2, plantillas = _req("GET", "number-templates")
-    electronica = any(t.get("isElectronic") and t.get("documentType") == "invoice"
-                      for t in (plantillas if isinstance(plantillas, list) else []))
+    # Señal PRINCIPAL: las banderas de la propia empresa en Alegra (settings). Antes se exigía que una serie de facturas viniera
+    # marcada `isElectronic`, pero en esta cuenta la facturación electrónica puede estar activa (canStampInvoices, asistente
+    # completado, CFDI 4.0) y la serie «Principal» seguir reportando isElectronic=False: daba un falso «no se puede timbrar».
+    ajustes = emp.get("settings") if isinstance(emp.get("settings"), dict) else {}
+    puede_timbrar = bool(ajustes.get("canStampInvoices")) and bool(ajustes.get("electronicInvoicing"))
+    asistente_completo = (ajustes.get("electronicInvoicingWizardProgress") or "") == "completed"
+    serie_electronica = any(t.get("isElectronic") and t.get("documentType") == "invoice"
+                            for t in (plantillas if isinstance(plantillas, list) else []))
     faltan = []
     if not emp.get("identification"):
         faltan.append("RFC de la empresa")
@@ -134,10 +140,18 @@ def estado_cuenta() -> dict:
         faltan.append("régimen fiscal de la empresa")
     if not (emp.get("address") or {}).get("zipCode"):
         faltan.append("domicilio fiscal (código postal)")
-    if not electronica:
-        faltan.append("numeración electrónica de facturas (certificado CSD)")
+    if not puede_timbrar:
+        faltan.append("facturación electrónica activa en Alegra (certificado CSD)")
+    elif not asistente_completo:
+        faltan.append("terminar el asistente de facturación electrónica de Alegra")
+    avisos = []
+    if puede_timbrar and not serie_electronica:
+        # Informativo, no bloquea: si al timbrar Alegra rechaza la numeración, hay que convertir la serie de facturas a electrónica.
+        avisos.append("Ninguna serie de facturas de venta está marcada como electrónica en Alegra; si al timbrar falla por la numeración, conviértela.")
     return {"ok": True, "empresa": emp.get("name"), "rfc": emp.get("identification"),
-            "regimen": emp.get("regime"), "timbrado_listo": not faltan, "faltan_para_timbrar": faltan}
+            "regimen": emp.get("regime"), "timbrado_listo": not faltan, "faltan_para_timbrar": faltan,
+            "puede_timbrar_alegra": puede_timbrar, "serie_electronica": serie_electronica,
+            "version_cfdi": ajustes.get("stampVersion"), "avisos": avisos}
 
 
 # ─────────────────────────────────────────────────────────────

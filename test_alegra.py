@@ -103,14 +103,16 @@ def nueva_so(sid, moneda="MXN", qty=2, precio=100.0, numero="500"):
 
 
 # ═════════════ Alegra simulado ═════════════
-ALG = {"multi": False, "electronica": False, "invoices": {}, "contactos": [], "items": [], "n": 0, "posts_invoices": 0, "gets_invoice": 0}
+ALG = {"multi": False, "electronica": False, "puede_timbrar": True, "wizard": "completed", "invoices": {}, "contactos": [], "items": [], "n": 0, "posts_invoices": 0, "gets_invoice": 0}
 
 
 def _req(method, path, body=None, params=None, timeout=40):
     path = path.lstrip("/")
     if path == "company":
         return 200, {"name": "MRO", "identification": "AAA010101AAA", "regimeKey": "GENERAL_REGIME_OF_MORAL_PEOPLE_LAW",
-                     "address": {"zipCode": "25016"}, "multicurrency": ALG["multi"]}
+                     "address": {"zipCode": "25016"}, "multicurrency": ALG["multi"],
+                     "settings": {"canStampInvoices": ALG["puede_timbrar"], "electronicInvoicing": ALG["puede_timbrar"],
+                                  "electronicInvoicingWizardProgress": ALG["wizard"], "stampVersion": 4.0}}
     if path == "number-templates":
         return 200, [{"isElectronic": ALG["electronica"], "documentType": "invoice"}]
     if path == "taxes":
@@ -153,7 +155,7 @@ alegra.configurado = lambda: True
 
 def reset(multi=False):
     MENSAJES.clear(); EVENTOS.clear(); REG.clear()
-    ALG.update(multi=multi, electronica=False, invoices={}, contactos=[], items=[], n=0, posts_invoices=0, gets_invoice=0)
+    ALG.update(multi=multi, electronica=False, puede_timbrar=True, wizard="completed", invoices={}, contactos=[], items=[], n=0, posts_invoices=0, gets_invoice=0)
     alegra._multi_cache.update(v=None, t=0.0)
     alegra_sync._terminadas.clear()
     ledger(True)
@@ -194,6 +196,29 @@ validador_sat.validar_draft = lambda d: {"errores": [], "avisos": []}
 r = alegra.crear_factura(alegra.borrador_desde_so("SO1"), timbrar=True)
 assert r["ok"] and list(ALG["invoices"].values())[0]["body"]["stamp"] == {"generateStamp": True, "version": "4.0"}
 validador_sat.validar_draft = validador_sat._orig
+
+# ── 2b) ¿Se puede timbrar? Manda la bandera de la empresa en Alegra, no la marca de la serie ──────
+reset()
+ec = alegra.estado_cuenta()
+assert ec["timbrado_listo"] is True and ec["faltan_para_timbrar"] == [] and ec["puede_timbrar_alegra"] is True, ec
+assert ec["serie_electronica"] is False and "Ninguna serie" in ec["avisos"][0], "la serie sin marca electrónica es solo un aviso, no bloquea"
+ALG["puede_timbrar"] = False
+ec = alegra.estado_cuenta()
+assert ec["timbrado_listo"] is False and any("facturación electrónica activa" in f for f in ec["faltan_para_timbrar"]), ec
+ALG.update(puede_timbrar=True, wizard="pending")
+ec = alegra.estado_cuenta()
+assert ec["timbrado_listo"] is False and any("asistente" in f for f in ec["faltan_para_timbrar"]), ec
+# desde el chat: con la cuenta lista «Crear y timbrar» sí timbra; sin cuenta lista se crea como borrador
+validador_sat._orig2 = validador_sat.validar_draft
+validador_sat.validar_draft = lambda d: {"errores": [], "avisos": []}
+reset(); nueva_so("SO1")
+ac._confirmar_cierre_venta = lambda *a, **k: None
+ac._alegra_crear("S1", alegra.borrador_desde_so("SO1"), True)
+assert list(ALG["invoices"].values())[0]["body"]["status"] == "open", "cuenta lista: se mandó a timbrar"
+reset(); nueva_so("SO1"); ALG["puede_timbrar"] = False
+ac._alegra_crear("S1", alegra.borrador_desde_so("SO1"), True)
+assert list(ALG["invoices"].values())[0]["body"]["status"] == "draft", "cuenta sin facturación electrónica: borrador"
+validador_sat.validar_draft = validador_sat._orig2
 
 # ── 3) Candado de duplicados y deshacer ──────────────────────────────────────────────────────────
 reset(); nueva_so("SO1")
