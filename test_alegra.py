@@ -116,7 +116,11 @@ def _req(method, path, body=None, params=None, timeout=40):
                      "settings": {"canStampInvoices": ALG["puede_timbrar"], "electronicInvoicing": ALG["puede_timbrar"],
                                   "electronicInvoicingWizardProgress": ALG["wizard"], "stampVersion": 4.0}}
     if path == "number-templates":
-        return 200, [{"isElectronic": ALG["electronica"], "documentType": "invoice"}]
+        return 200, [{"id": "1", "name": "Principal", "prefix": None, "nextInvoiceNumber": 1, "isDefault": True, "status": "active",
+                      "isElectronic": ALG["electronica"], "documentType": "invoice"},
+                     {"id": "12", "name": "MRO electrónica", "prefix": "MRO", "nextInvoiceNumber": 1, "isDefault": False, "status": "active",
+                      "isElectronic": ALG.get("serie12", False), "documentType": "invoice"},
+                     {"id": "6", "name": "Factura global", "prefix": "FG", "isElectronic": True, "documentType": "globalInvoice", "status": "active"}]
     if path == "taxes":
         return 200, [{"id": 2, "type": "IVA", "percentage": "16", "name": "IVA 16%"}]
     if path == "contacts" and method == "GET":
@@ -132,6 +136,8 @@ def _req(method, path, body=None, params=None, timeout=40):
     if path == "items" and method == "POST":
         ALG["n"] += 1
         return 201, {"id": 200 + ALG["n"], **body}
+    if path == "invoices" and method == "POST" and ALG.get("folio_choque") and not (body.get("numberTemplate") or {}).get("id") == "12":
+        return 400, {"message": "Ya existe una factura con el folio ingresado"}
     if path == "invoices" and method == "POST":
         ALG["posts_invoices"] += 1
         ALG["n"] += 1
@@ -167,6 +173,7 @@ alegra.configurado = lambda: True
 
 def reset(multi=False):
     MENSAJES.clear(); EVENTOS.clear(); REG.clear()
+    ALG.pop("folio_choque", None); os.environ.pop("ALEGRA_NUMERACION_ID", None)
     ALG.update(multi=multi, electronica=False, puede_timbrar=True, wizard="completed", invoices={}, contactos=[], items=[], n=0, posts_invoices=0, gets_invoice=0)
     alegra_sync._terminadas.clear()
     ledger(True)
@@ -413,5 +420,24 @@ assert d["ok"] and crea["invoice_id"] not in ALG["invoices"], d
 os.environ["ALEGRA_MODO"] = "produccion"
 reset(); nueva_so("SO1")
 assert alegra.borrador_desde_so("SO1")["timbrable"] is True
+
+# ── 7) Numeración (folio): el caso real de la prueba del 27-nov ──────────────────────────────────
+# La numeración por defecto («Principal», sin prefijo) arranca en el folio 1 y ya existe una factura con ese folio → Alegra rechaza.
+os.environ["ALEGRA_MODO"] = "prueba"
+reset(); nueva_so("SO1"); ALG["folio_choque"] = True
+r = alegra.crear_factura(alegra.borrador_desde_so("SO1"))
+assert r["ok"] is False and "ALEGRA_NUMERACION_ID" in r["error"] and "MRO electrónica" in r["error"] and "Principal" in r["error"], r
+assert "Factura global" not in r["error"], "solo se listan numeraciones de factura de venta"
+assert ALG["posts_invoices"] == 0 and not ALG["invoices"], "no quedó nada a medias"
+# con la numeración propia configurada, el borrador se crea y se manda esa numeración
+os.environ["ALEGRA_NUMERACION_ID"] = "12"
+r = alegra.crear_factura(alegra.borrador_desde_so("SO1"))
+assert r["ok"] and r["verificacion"]["ok"] and list(ALG["invoices"].values())[0]["body"]["numberTemplate"] == {"id": "12"}, r
+os.environ.pop("ALEGRA_NUMERACION_ID")
+reset(); nueva_so("SO1")
+alegra.crear_factura(alegra.borrador_desde_so("SO1"))
+assert "numberTemplate" not in list(ALG["invoices"].values())[0]["body"], "sin configurar no se manda numeración (la de Alegra por defecto)"
+assert [n["id"] for n in alegra.numeraciones_factura()] == ["1", "12"]
+os.environ["ALEGRA_MODO"] = "produccion"
 
 print("OK test_alegra")

@@ -71,6 +71,30 @@ def modo() -> str:
     return "produccion" if os.environ.get("ALEGRA_MODO", "prueba").strip().lower() == "produccion" else "prueba"
 
 
+def numeracion_id() -> str:
+    """Id de la numeración (serie de folios) de Alegra con la que salen las facturas de este sistema: env ALEGRA_NUMERACION_ID.
+    Vacío = la numeración por defecto de Alegra («Principal»). Se configura cuando esa por defecto no sirve (p. ej. arranca en el
+    folio 1 sin prefijo y ese folio ya existe)."""
+    return os.environ.get("ALEGRA_NUMERACION_ID", "").strip()
+
+
+def numeraciones_factura() -> list[dict]:
+    """Numeraciones de facturas de venta activas en Alegra: [{id, nombre, prefijo, siguiente, por_defecto, electronica}]."""
+    st, nt = _req("GET", "number-templates")
+    return [{"id": str(t.get("id")), "nombre": t.get("name"), "prefijo": t.get("prefix") or "", "siguiente": t.get("nextInvoiceNumber"),
+             "por_defecto": bool(t.get("isDefault")), "electronica": bool(t.get("isElectronic"))}
+            for t in (nt if isinstance(nt, list) else [])
+            if t.get("documentType") == "invoice" and t.get("status", "active") == "active"]
+
+
+def _error_folio(data: object) -> str:
+    """Mensaje claro cuando Alegra rechaza el folio (la numeración elegida ya tiene ese folio)."""
+    opciones = "; ".join(f"id {n['id']} «{n['nombre']}» prefijo «{n['prefijo'] or '—'}» siguiente {n['siguiente']}" for n in numeraciones_factura())
+    return (f"Alegra rechazó el folio: {_msg(data)}. La numeración {'ALEGRA_NUMERACION_ID=' + numeracion_id() if numeracion_id() else 'por defecto («Principal»)'} "
+            f"arranca en un folio que ya existe en la cuenta. Crea en Alegra una numeración de facturas de venta con un prefijo propio y "
+            f"pon su id en ALEGRA_NUMERACION_ID. Numeraciones de factura hoy: {opciones or 'no pude listarlas'}.")
+
+
 def _auth() -> str:
     cred = f"{os.environ.get('ALEGRA_EMAIL', '')}:{os.environ.get('ALEGRA_TOKEN', '')}"
     return "Basic " + base64.b64encode(cred.encode()).decode()
@@ -450,6 +474,8 @@ def crear_factura(draft: dict, timbrar: bool = False) -> dict:
     }
     if cli.get("regimeClient"):
         body["regimeClient"] = cli["regimeClient"]
+    if numeracion_id():
+        body["numberTemplate"] = {"id": numeracion_id()}
     if timbrar:
         body["status"] = "open"
         body["stamp"] = {"generateStamp": True, "version": "4.0"}
@@ -466,6 +492,8 @@ def crear_factura(draft: dict, timbrar: bool = False) -> dict:
     if isinstance(inv, dict) and inv.get("id"):  # timbrado falló: la factura quedó en borrador
         return {"ok": True, **_resumen_factura(inv), "timbrada": False, "cliente_nuevo": cliente_nuevo,
                 "so_id": draft.get("so_id"), "aviso": f"No se pudo timbrar, quedó en borrador: {_msg(data.get('error') if isinstance(data, dict) else data)}"}
+    if "folio" in _msg(data).lower():
+        return {"ok": False, "error": _error_folio(data), "status": st}
     return {"ok": False, "error": _msg(data), "status": st}
 
 
