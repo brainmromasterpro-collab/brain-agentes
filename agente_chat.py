@@ -6077,6 +6077,55 @@ def _resolver_tipo_archivo(stream_id: str, eleccion: str) -> None:
         _procesar_evidencia_receiving(stream_id, "", url, nombre, mime)
 
 
+def _aplicar_terminos_usuario(stream_id: str, texto: str) -> bool:
+    """El usuario escribe unas condiciones de pago («100% advance», «net 30») mientras el último previo de compra espera
+    términos: se aplican y se vuelve a mostrar el previo. Si 1CRM ya las tiene en la cuenta del proveedor, mandan esas. NO
+    escribe nada en 1CRM. False si el texto no son condiciones o no hay ningún previo esperándolas."""
+    import compra_proveedor
+    import sales_order
+    terminos = sales_order.terminos_so(texto)
+    if not terminos:
+        return False
+    previos = _mensajes_con_marcador("COTEJO_PROVEEDOR", stream_id)
+    if not previos:
+        return False
+    previo = previos[-1]
+    momento = previo.pop("_ts", "")
+    creados = _mensajes_con_marcador("PO_CREADO", stream_id)
+    if creados and creados[-1].get("_ts", "") > momento:
+        return False
+    pendientes = [g for g in ((previo.get("cotejo") or {}).get("grupos") or []) if g.get("sin_terminos_pago")]
+    if not pendientes:
+        return False
+    notas = []
+    for g in pendientes:
+        leido = g.get("proveedor_nombre", "")
+        nombre = compra_proveedor.proveedor_en_crm(leido) or leido
+        del_crm = compra_proveedor._terminos_proveedor(nombre)
+        if nombre != leido:
+            g.update(proveedor_leido=leido, proveedor_nombre=nombre, proveedor_documento=nombre)
+        else:
+            g.setdefault("proveedor_documento", nombre)
+        extr, motivo, seguro = compra_proveedor.proveedor_extranjero(nombre, g.get("moneda_codigo", ""))
+        g.update(proveedor_extranjero=extr, iva_incierto=not seguro,
+                 iva_texto=(f"Sin IVA ({motivo})" if extr else f"Con IVA según el perfil fiscal de la cuenta del cliente ({motivo})"))
+        if del_crm:
+            g.update(terminos_pago=del_crm, terminos_origen="proveedor", sin_terminos_pago=False)
+            notas.append(f"«{nombre}» ya tiene «{del_crm}» en 1CRM; uso esas")
+        else:
+            g.update(terminos_pago=terminos, terminos_origen="usuario", terminos_usuario=terminos, sin_terminos_pago=False)
+            notas.append(f"anoté «{terminos}» para «{nombre}» en este PO (no cambié su cuenta en 1CRM)")
+    supabase.table("mensajes").insert({
+        "stream_id": stream_id, "role": "assistant", "procesado": True, "metadata": {},
+        "content": "Listo: " + "; ".join(notas) + ". Revisa el previo y confirma.",
+    }).execute()
+    supabase.table("mensajes").insert({
+        "stream_id": stream_id, "role": "assistant", "procesado": True, "metadata": {"cotejo_proveedor": True},
+        "content": "[COTEJO_PROVEEDOR]" + json.dumps(previo, ensure_ascii=False),
+    }).execute()
+    return True
+
+
 def _manejar_compras(msg: dict, stream_id: str, contenido: str, _md0: dict) -> bool:
     """Manejador determinista del stream 'compras' (Purchase Order). Siempre atiende."""
     _file_url  = _md0.get("file_url", "")
@@ -6141,6 +6190,9 @@ def _manejar_compras(msg: dict, stream_id: str, contenido: str, _md0: dict) -> b
 
     if not _file_url and not _urls and (contenido or "").strip() in (_OPC_COTIZ, _OPC_PAGO, _OPC_RECEP):
         _resolver_tipo_archivo(stream_id, (contenido or "").strip())   # respuesta a «¿qué es este archivo?»
+    elif (not _file_url and not _urls and len((contenido or "").strip()) <= 60
+          and _aplicar_terminos_usuario(stream_id, (contenido or "").strip())):
+        pass   # respondió con las condiciones de pago que faltaban: previo actualizado
     elif _urls:
         _procesar_link_proveedor(stream_id, _urls)
     elif _file_url:

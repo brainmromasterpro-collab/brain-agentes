@@ -201,25 +201,32 @@ _PALABRAS_LEGALES = {"SA", "S", "A", "DE", "CV", "RL", "SAPI", "LLC", "INC", "LT
                      "SPA", "OF", "THE", "AND", "ET", "OE", "EE", "AE", "LIMITED", "CORPORATION", "COMPANY"}
 
 
+def _palabras_proveedor(nombre: str) -> list:
+    """Palabras comparables de un nombre de proveedor: sin acentos ni sufijos legales y con la transliteración más común."""
+    n = sales_order._norm(nombre or "").upper()
+    return [w.replace("PH", "F").replace("C", "K").replace("Y", "I")
+            for w in re.findall(r"[A-Z0-9]+", n) if w not in _PALABRAS_LEGALES]
+
+
 def _clave_proveedor(nombre: str) -> str:
     """Forma comparable de un nombre de proveedor: sin acentos ni sufijos legales y con la transliteración más común
     (C→K, PH→F, Y→I) — el mismo proveedor aparece como «ELECTRAPOTHIKI S.A.» en su documento y «ELEKTRAPOTHEKA OF
     THESSALONIKI» en el CRM."""
-    n = sales_order._norm(nombre or "").upper()
-    palabras = [w for w in re.findall(r"[A-Z0-9]+", n) if w not in _PALABRAS_LEGALES]
-    k = "".join(palabras).replace("PH", "F").replace("C", "K").replace("Y", "I")
-    return k
+    return "".join(_palabras_proveedor(nombre))
 
 
 def proveedor_en_crm(nombre: str) -> str:
     """Nombre EXACTO de la cuenta Supplier del CRM que corresponde a `nombre` (el que leyó la visión o el que trae un
-    link): coincidencia exacta, o muy parecida (≥0.85 y claramente la mejor, con ≥8 letras). '' si no hay. Solo
-    lectura; el resultado se muestra en el previo y el usuario puede cambiarlo."""
+    link): coincidencia exacta; nombre ABREVIADO (las palabras leídas son el comienzo del nombre de UNA sola cuenta, p. ej.
+    «Sand-Rite» → «Sand-Rite Manufacturing Co.»); o muy parecida (≥0.85 y claramente la mejor, con ≥8 letras). '' si no
+    hay o si hay varias posibles. Solo lectura; el resultado se muestra en el previo y el usuario puede cambiarlo."""
     nombre = (nombre or "").strip()
     if not nombre:
         return ""
     n_exacto = sales_order._norm(nombre)
     clave = _clave_proveedor(nombre)
+    palabras = _palabras_proveedor(nombre)
+    abreviadas = []
     puntajes = []
     try:
         offset = 0
@@ -231,6 +238,9 @@ def proveedor_en_crm(nombre: str) -> str:
                     continue
                 if sales_order._norm(nom) == n_exacto:
                     return nom
+                # nombre abreviado: todas las palabras leídas (≥6 letras en total) abren el nombre de la cuenta
+                if len(clave) >= 6 and _palabras_proveedor(nom)[:len(palabras)] == palabras:
+                    abreviadas.append(nom)
                 if len(clave) >= 8:
                     puntajes.append((difflib.SequenceMatcher(None, clave, _clave_proveedor(nom)).ratio(), nom))
             if len(page) < 100:
@@ -239,6 +249,10 @@ def proveedor_en_crm(nombre: str) -> str:
     except Exception as e:
         log.warning(f"proveedor_en_crm({nombre!r}): {e}")
         return ""
+    if len(abreviadas) == 1:
+        return abreviadas[0]
+    if len(abreviadas) > 1:
+        return ""       # varias cuentas empiezan igual: no se adivina
     puntajes.sort(reverse=True)
     if puntajes and puntajes[0][0] >= 0.85 and (len(puntajes) == 1 or puntajes[0][0] - puntajes[1][0] >= 0.05):
         return puntajes[0][1]
@@ -848,6 +862,10 @@ def crear_po_y_ap(draft: dict) -> dict:
              if not ((sales_order._num(ln.get("quantity")) or 0) > 0 and (sales_order._num(ln.get("unit_price") or ln.get("precio_costo")) or 0) > 0)]
     if malas:
         return {"error": f"cantidad y precio deben ser mayores a cero en cada línea (revisa: {', '.join(malas)})"}
+    # El nombre puede venir abreviado («Sand-Rite»): se usa la cuenta que ya existe en el CRM en vez de dar de alta un duplicado.
+    _existente = proveedor_en_crm(draft.get("proveedor_nombre", ""))
+    if _existente:
+        draft = {**draft, "proveedor_nombre": _existente}
     supplier_id = _buscar_o_crear_proveedor(draft.get("proveedor_nombre", ""))
     if not supplier_id:
         return {"error": "no se pudo resolver ni dar de alta el proveedor"}
@@ -859,7 +877,9 @@ def crear_po_y_ap(draft: dict) -> dict:
     if not terminos:
         # Sin términos en 1CRM: valen los que trae el documento del proveedor (cotización/proforma), pero solo si el
         # proveedor del PO sigue siendo el del documento (si el usuario lo cambió en el widget, no se arrastran).
-        td = sales_order.terminos_so(draft.get("terminos_documento", ""))
+        # Prioridad: lo que el usuario escribió en el chat para este PO, luego lo del documento.
+        td = (sales_order.terminos_so(draft.get("terminos_usuario", ""))
+              or sales_order.terminos_so(draft.get("terminos_documento", "")))
         if td and sales_order._norm(draft.get("proveedor_nombre", "")) == sales_order._norm(draft.get("proveedor_documento", "")):
             terminos = td
     draft = {**draft, "terminos_pago": terminos}
