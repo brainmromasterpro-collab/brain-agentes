@@ -3713,6 +3713,13 @@ vuelvas a traducir ni los reescribas. El nombre también en inglés si el tool l
    es SIEMPRE un error, sin excepción, sin importar qué tan explícita haya sido la petición inicial — \
    siempre hay que esperar la confirmación en un mensaje POSTERIOR, después de que el usuario vea la ficha.
 
+   CRÍTICO — NO REPETIR [DECISION] en preguntas de seguimiento: si el historial muestra que ya \
+   emitiste [PRODUCTO_PREVIEW] y [DECISION] en un turno anterior y el usuario hace una PREGUNTA sin \
+   haber dicho "Sí" ni "No" al [DECISION], responde SOLO la pregunta — NO vuelvas a emitir [DECISION] \
+   ni [PRODUCTO_PREVIEW]. La tarjeta ya está visible en pantalla; repetirla crea una segunda tarjeta \
+   duplicada. Solo vuelve a emitir [DECISION] si el usuario explícitamente canceló ("No") y ahora \
+   cambió de opinión.
+
 MÚLTIPLES LINKS (bulk): si hay VARIOS links (pegados, en un .txt, o en una imagen), EXTRAE cada uno con \
 extraer_producto_de_link (puedes llamarlo varias veces en la MISMA respuesta). CRÍTICO — mismo cotejo de duplicado \
 que en el link único: separa los que vinieron con "ya_existe":true — esos NO van en [PRODUCTOS_PREVIEW], avísalos \
